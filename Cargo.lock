@@ -8127,6 +8127,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tests-e2e"
+version = "0.1.0"
+dependencies = [
+ "og-core",
+ "og-io",
+ "og-sfm",
+ "og-train",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "text_placeholder"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

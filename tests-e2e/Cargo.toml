@@ -1,0 +1,24 @@
+[package]
+name = "tests-e2e"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# Test-only workspace member: no library or binary, just the end-to-end
+# pipeline test. Run with:
+#   OPENGAUSSIAN_TEST_DATASET=$PWD/vendor/testdata/kitchen \
+#     cargo test -p tests-e2e -- --ignored --nocapture
+[[test]]
+name = "pipeline"
+path = "pipeline.rs"
+
+[dependencies]
+og-core = { path = "../crates/og-core" }
+og-io = { path = "../crates/og-io" }
+og-sfm = { path = "../crates/og-sfm" }
+og-train = { path = "../crates/og-train" }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing-subscriber = { workspace = true }

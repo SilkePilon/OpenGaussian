@@ -7,6 +7,7 @@ members = [
     "crates/og-train",
     "crates/og-viewer",
     "apps/opengaussian",
+    "tests-e2e",
 ]
 default-members = ["apps/opengaussian"]
 
