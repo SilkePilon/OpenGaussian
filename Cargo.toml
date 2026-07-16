@@ -29,6 +29,7 @@ gstreamer = "0.25"
 gstreamer-app = "0.25"
 tracing = "0.1"
 tempfile = "3"
+flate2 = "1"
 
 # brush — pinned rev, see Global Constraints
 brush-render = { git = "https://github.com/ArthurBrussee/brush", rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0" }

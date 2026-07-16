@@ -501,6 +501,7 @@ dependencies = [
 name = "og-io"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "gstreamer",
  "gstreamer-app",
  "image",

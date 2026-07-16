@@ -134,16 +134,23 @@ mod tests {
     #[test]
     fn open_missing_manifest_is_error() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(matches!(Project::open(tmp.path()), Err(ProjectError::NotAProject(_))));
+        assert!(matches!(
+            Project::open(tmp.path()),
+            Err(ProjectError::NotAProject(_))
+        ));
     }
 
     #[test]
     fn open_future_version_is_error() {
         let tmp = tempfile::tempdir().unwrap();
         let p = Project::create(tmp.path(), "x").unwrap();
-        let raw = std::fs::read_to_string(p.dir.join("project.json")).unwrap()
+        let raw = std::fs::read_to_string(p.dir.join("project.json"))
+            .unwrap()
             .replace("\"version\": 1", "\"version\": 999");
         std::fs::write(p.dir.join("project.json"), raw).unwrap();
-        assert!(matches!(Project::open(tmp.path()), Err(ProjectError::UnsupportedVersion(999))));
+        assert!(matches!(
+            Project::open(tmp.path()),
+            Err(ProjectError::UnsupportedVersion(999))
+        ));
     }
 }

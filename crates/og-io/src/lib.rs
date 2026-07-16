@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 pub mod images;
 pub mod sharpness;
+pub mod spz;
 pub mod video;
 
 /// Outcome of an import operation: how many files were imported, and which
