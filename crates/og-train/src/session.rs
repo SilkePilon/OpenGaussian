@@ -14,8 +14,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt as _;
 use tokio_util::sync::CancellationToken;
 
-use crate::RawSplats;
 use crate::settings::{TrainSettings, apply_settings};
+use crate::{RawSplats, SplatView};
 
 /// High-level training progress events, mapped from brush's
 /// [`ProcessMessage`] stream.
@@ -130,22 +130,7 @@ impl TrainSession {
     /// Export the latest splat snapshot as a binary PLY file at `path`
     /// (parent directories are created as needed).
     pub async fn export_ply(&self, path: &Path) -> anyhow::Result<()> {
-        let splats = self
-            .splat_view
-            .latest()
-            .context("no splats available to export yet")?;
-        let bytes = brush_serde::splat_to_ply(splats, None)
-            .await
-            .context("serializing splats to PLY")?;
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        tokio::fs::write(path, bytes)
-            .await
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        export_ply_from(&self.splat_view, path).await
     }
 
     /// Read the latest splat snapshot back to the CPU in the layout
@@ -156,13 +141,45 @@ impl TrainSession {
     /// Returns `None` when no splats have been published yet or GPU readback
     /// fails (the failure is logged).
     pub async fn read_splats(&self) -> Option<RawSplats> {
-        let splats = self.splat_view.latest()?;
-        match read_raw_splats(splats).await {
-            Ok(raw) => Some(raw),
-            Err(error) => {
-                tracing::warn!(%error, "splat readback failed");
-                None
-            }
+        read_splats_from(&self.splat_view).await
+    }
+}
+
+/// Export the latest splat snapshot in `view` as a binary PLY file at `path`
+/// (parent directories are created as needed).
+///
+/// Free-function form of [`TrainSession::export_ply`]: a [`SplatView`] clone
+/// is `Send` and independent of the session's lifetime, so callers holding
+/// the session in main-thread-only storage can clone the view out and run
+/// the export on a worker runtime.
+pub async fn export_ply_from(view: &SplatView, path: &Path) -> anyhow::Result<()> {
+    let splats = view.latest().context("no splats available to export yet")?;
+    let bytes = brush_serde::splat_to_ply(splats, None)
+        .await
+        .context("serializing splats to PLY")?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    tokio::fs::write(path, bytes)
+        .await
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Read the latest splat snapshot in `view` back to the CPU. Free-function
+/// form of [`TrainSession::read_splats`]; see there for the layout contract.
+///
+/// Returns `None` when no splats have been published yet or GPU readback
+/// fails (the failure is logged).
+pub async fn read_splats_from(view: &SplatView) -> Option<RawSplats> {
+    let splats = view.latest()?;
+    match read_raw_splats(splats).await {
+        Ok(raw) => Some(raw),
+        Err(error) => {
+            tracing::warn!(%error, "splat readback failed");
+            None
         }
     }
 }

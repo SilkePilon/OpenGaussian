@@ -13,7 +13,7 @@ pub use brush_render::Splats;
 /// CPU-side splat buffers, in exactly the layout `og_io::spz::write_spz`
 /// consumes (log scales, pre-sigmoid alphas, `[x, y, z, w]` quaternions).
 pub use og_io::spz::SplatBuffers as RawSplats;
-pub use session::{TrainEvent, TrainSession};
+pub use session::{TrainEvent, TrainSession, export_ply_from, read_splats_from};
 pub use settings::{TrainSettings, apply_settings};
 
 /// Live, cloneable view of the training process's latest splat snapshot.

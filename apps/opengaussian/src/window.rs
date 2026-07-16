@@ -94,8 +94,7 @@ mod imp {
             sidebar_toolbar.set_content(Some(&self.stage_list));
             let sidebar_page = adw::NavigationPage::new(&sidebar_toolbar, "Pipeline");
 
-            // --- Content: real Import (Task 13) + Poses (Task 14) panels +
-            // placeholder status pages for the remaining stages (Tasks 15-16) ---
+            // --- Content: one real panel per pipeline stage ---
             let import_panel = crate::stages::import::ImportPanel::new();
             self.content_stack
                 .add_named(&import_panel, Some(&Stage::Import.to_string()));
@@ -105,13 +104,9 @@ mod imp {
             let train_panel = crate::stages::train::TrainPanel::new();
             self.content_stack
                 .add_named(&train_panel, Some(&Stage::Train.to_string()));
-            let export_page = adw::StatusPage::builder()
-                .title(Stage::Export.to_string())
-                .description("Export the trained splat for use elsewhere.")
-                .icon_name("document-save-symbolic")
-                .build();
+            let export_panel = crate::stages::export::ExportPanel::new();
             self.content_stack
-                .add_named(&export_page, Some(&Stage::Export.to_string()));
+                .add_named(&export_panel, Some(&Stage::Export.to_string()));
 
             // Vertical split: shared 3D viewport on top, stage panel below.
             let paned = gtk::Paned::new(gtk::Orientation::Vertical);
@@ -146,6 +141,7 @@ mod imp {
             {
                 let menu = gio::Menu::new();
                 menu.append(Some("Random splats"), Some("win.debug-random-splats"));
+                menu.append(Some("Open PLY in viewport"), Some("win.debug-open-ply"));
                 let debug_button = gtk::MenuButton::builder()
                     .icon_name("applications-science-symbolic")
                     .tooltip_text("Debug")
@@ -346,13 +342,20 @@ impl Window {
         self.imp().toast_overlay.add_toast(adw::Toast::new(message));
     }
 
+    /// Show a pre-built toast (e.g. one carrying an action button) over
+    /// whatever view is active.
+    pub fn add_toast(&self, toast: adw::Toast) {
+        self.imp().toast_overlay.add_toast(toast);
+    }
+
     /// Show a transient error toast over whatever view is active.
     pub fn show_error_toast(&self, message: &str) {
         self.show_toast(message);
     }
 
     /// Debug-build-only actions: "Random splats" fills the viewport with a
-    /// random splat cloud, exercising the whole render path interactively.
+    /// random splat cloud, exercising the whole render path interactively;
+    /// "Open PLY in viewport" loads an exported PLY back for verification.
     #[cfg(debug_assertions)]
     fn install_debug_actions(&self) {
         let action = gio::SimpleAction::new("debug-random-splats", None);
@@ -361,6 +364,16 @@ impl Window {
             self,
             move |_, _| {
                 win.debug_random_splats();
+            }
+        ));
+        self.add_action(&action);
+
+        let action = gio::SimpleAction::new("debug-open-ply", None);
+        action.connect_activate(clone!(
+            #[weak(rename_to = win)]
+            self,
+            move |_, _| {
+                win.debug_open_ply();
             }
         ));
         self.add_action(&action);
@@ -390,6 +403,66 @@ impl Window {
             &device.into(),
         );
         viewport.set_debug_splats(splats);
+    }
+
+    /// Pick a PLY file, parse it off the main thread, and display the splats
+    /// in the viewport — the round-trip check for exported files.
+    #[cfg(debug_assertions)]
+    fn debug_open_ply(&self) {
+        use brush_render::gaussian_splats::SplatRenderMode;
+
+        // Splats must live on the viewer's burn device to render.
+        let Some(device) = self.viewport().burn_device() else {
+            self.show_error_toast("Viewer is still starting up — try again in a moment");
+            return;
+        };
+
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("PLY splats"));
+        filter.add_suffix("ply");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let dialog = gtk::FileDialog::builder()
+            .title("Open PLY")
+            .filters(&filters)
+            .default_filter(&filter)
+            .build();
+
+        let win = self.clone();
+        glib::spawn_future_local(async move {
+            // Err covers dismissal as well as real failures; nothing to do.
+            let Ok(file) = dialog.open_future(Some(&win)).await else {
+                return;
+            };
+            let Some(path) = file.path() else { return };
+
+            // Parse on tokio (the loader wants an AsyncRead); only the CPU
+            // buffers come back — tensors are created on the main context,
+            // mirroring the random-splats action.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            crate::runtime().spawn(async move {
+                let result: anyhow::Result<brush_serde::SplatData> = async {
+                    let file = tokio::fs::File::open(&path).await?;
+                    let message = brush_serde::load_splat_from_ply(file, None).await?;
+                    Ok(message.data)
+                }
+                .await;
+                let _ = tx.send(result);
+            });
+            let Some(result) = rx.recv().await else {
+                return;
+            };
+            match result {
+                Ok(data) => {
+                    let splats = data.into_splats(&device.into(), SplatRenderMode::Default);
+                    win.viewport().set_debug_splats(splats);
+                }
+                Err(e) => {
+                    tracing::error!("debug PLY load failed: {e:#}");
+                    win.show_error_toast(&format!("Could not load PLY: {e:#}"));
+                }
+            }
+        });
     }
 }
 
