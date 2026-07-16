@@ -5,3 +5,8 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+image = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
