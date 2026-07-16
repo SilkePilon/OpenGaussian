@@ -135,6 +135,28 @@ fn every_nth_zero_keeps_every_frame() {
 }
 
 #[test]
+fn garbage_file_errors_instead_of_hanging() {
+    if gst::init().is_err() {
+        eprintln!("SKIP: gst::init() failed");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Valid extension, garbage bytes: typefind/decodebin fails after
+    // construction, so the error surfaces on the bus mid-pipeline. This
+    // exercises the post-construction failure path (teardown must still
+    // run and the call must return an error rather than spin forever).
+    let bogus = tmp.path().join("garbage.mp4");
+    std::fs::write(&bogus, vec![0xABu8; 4096]).expect("write garbage clip");
+
+    let opts = ExtractOptions {
+        every_nth: 1,
+        sharpness_window: 0,
+    };
+    let result = extract_frames(&bogus, &tmp.path().join("frames"), &opts, |_| {});
+    assert!(result.is_err(), "garbage input must error, not hang");
+}
+
+#[test]
 fn missing_file_is_an_error() {
     if gst::init().is_err() {
         eprintln!("SKIP: gst::init() failed");

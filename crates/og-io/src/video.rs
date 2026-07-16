@@ -53,6 +53,24 @@ pub fn extract_frames(
     );
     let pipeline = gst::parse::launch(&desc)
         .map_err(|e| ImportError::Gst(format!("pipeline construction failed: {e}")))?;
+
+    // From here on the pipeline exists: every exit path — including
+    // setup failures inside `run_pipeline` — must go through the Null
+    // teardown below, or streaming threads may be left running.
+    let result = run_pipeline(&pipeline, dest_dir, opts, &mut progress);
+    let _ = pipeline.set_state(gst::State::Null);
+    result
+}
+
+/// Post-construction phase: locate the appsink, start the pipeline and
+/// pump frames. Fallible so that [`extract_frames`] can capture any
+/// failure and still run the unconditional `set_state(Null)` teardown.
+fn run_pipeline(
+    pipeline: &gst::Element,
+    dest_dir: &Path,
+    opts: &ExtractOptions,
+    progress: &mut impl FnMut(u32),
+) -> Result<ImportReport, ImportError> {
     let bin = pipeline
         .clone()
         .downcast::<gst::Bin>()
@@ -70,11 +88,7 @@ pub fn extract_frames(
         .set_state(gst::State::Playing)
         .map_err(|e| ImportError::Gst(format!("failed to start pipeline: {e}")))?;
 
-    let result = pump_frames(&sink, &bus, dest_dir, opts, &mut progress);
-
-    // Always tear down, success or not.
-    let _ = pipeline.set_state(gst::State::Null);
-    result
+    pump_frames(&sink, &bus, dest_dir, opts, progress)
 }
 
 /// Pull decoded frames from `sink` until EOS, applying the window
