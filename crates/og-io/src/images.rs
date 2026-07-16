@@ -6,7 +6,9 @@
 use crate::{ImportError, ImportReport};
 use std::path::{Path, PathBuf};
 
-const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+/// Image file extensions (lowercase) that [`import_images`] accepts.
+/// Exported so UIs can build matching file filters.
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 
 /// Import `sources` into `dest_dir`, copying supported image files as
 /// `frame_00001.<ext>`, `frame_00002.<ext>`, … in sorted source order

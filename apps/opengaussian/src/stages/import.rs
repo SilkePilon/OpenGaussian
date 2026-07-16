@@ -16,6 +16,7 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use glib::clone;
 use og_core::pipeline::{Stage, StageStatus};
+use og_io::images::SUPPORTED_EXTENSIONS;
 use og_io::video::ExtractOptions;
 use og_io::{ImportError, ImportReport};
 use std::cell::{Cell, RefCell};
@@ -26,8 +27,6 @@ use std::time::Duration;
 const THUMB_SIZE: i32 = 96;
 /// Cap on rendered thumbnails; the rest are summarized as "+N more".
 const MAX_THUMBS: usize = 200;
-/// Matches `og_io::images::SUPPORTED_EXTENSIONS`.
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm"];
 
 /// Events from a blocking import job back to the panel (main context).
@@ -263,7 +262,7 @@ impl ImportPanel {
         let Some(win) = self.window() else { return };
         let filter = gtk::FileFilter::new();
         filter.set_name(Some("Images"));
-        for ext in IMAGE_EXTENSIONS {
+        for ext in SUPPORTED_EXTENSIONS {
             filter.add_suffix(ext);
         }
         let dialog = file_dialog("Add Images", &filter);
@@ -382,7 +381,9 @@ impl ImportPanel {
             return;
         }
         let images_dir = project.borrow().images_dir();
-        let existing = count_files(&images_dir);
+        // Count only images: the confirmation dialog talks about images,
+        // and stray non-image files alone are not worth a scary prompt.
+        let existing = list_images(&images_dir).len();
 
         let panel = self.clone();
         glib::spawn_future_local(async move {
@@ -495,6 +496,10 @@ impl ImportPanel {
             Err(e) => {
                 tracing::error!("import failed: {e}");
                 win.show_error_toast(&format!("Import failed: {e}"));
+                if cleared {
+                    self.reset_import_meta(&win);
+                    self.refresh_thumbnails(true);
+                }
                 win.set_stage_status(Stage::Import, &StageStatus::Failed(e.to_string()));
                 return;
             }
@@ -509,6 +514,9 @@ impl ImportPanel {
                 "Nothing imported — {} file(s) skipped (see the skipped-files log)",
                 report.skipped.len()
             ));
+            if cleared {
+                self.reset_import_meta(&win);
+            }
             win.refresh_stage_statuses(); // clear the transient Running state
             self.refresh_thumbnails(true);
             return;
@@ -546,6 +554,21 @@ impl ImportPanel {
         };
         win.show_toast(&msg);
         self.refresh_thumbnails(true);
+    }
+
+    /// The images dir was cleared but the import produced nothing: persist
+    /// that reality (count 0, no source) so Import does not stay Done —
+    /// and Poses unlocked — against a dataset that no longer exists.
+    fn reset_import_meta(&self, win: &crate::window::Window) {
+        let Some(project) = win.project() else { return };
+        let mut p = project.borrow_mut();
+        p.meta.import.image_count = 0;
+        p.meta.import.source = None;
+        if let Err(e) = p.save() {
+            tracing::error!("project save failed: {e}");
+            drop(p);
+            win.show_error_toast(&format!("Could not save project: {e}"));
+        }
     }
 
     /// Populate (or hide) the skipped-files log and warn each skip.
@@ -697,17 +720,10 @@ fn list_images(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && has_extension(p, IMAGE_EXTENSIONS))
+        .filter(|p| p.is_file() && has_extension(p, SUPPORTED_EXTENSIONS))
         .collect();
     files.sort();
     files
-}
-
-/// Entries directly inside `dir` (0 if it is missing or unreadable).
-fn count_files(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|entries| entries.flatten().count())
-        .unwrap_or(0)
 }
 
 /// Delete everything inside `dir` (but not `dir` itself).
