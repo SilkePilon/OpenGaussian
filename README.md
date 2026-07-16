@@ -1,0 +1,97 @@
+# OpenGaussian
+
+A GNOME-native Gaussian-splatting studio for Linux — capture a scene with
+your camera, and OpenGaussian turns it into a 3D Gaussian splat you can
+inspect live and export. Think [Postshot]-style workflow, but free software,
+built with GTK4/libadwaita, and running end-to-end on your own machine.
+
+<!-- TODO: screenshot of the main window once the UI is stable -->
+
+[Postshot]: https://www.jawset.com/
+
+## What it does (v1)
+
+The whole pipeline runs locally, driven from a four-stage workflow:
+
+1. **Import** — bring in a folder of photos, or a video: frames are
+   extracted with GStreamer and scored for sharpness so blurry frames are
+   dropped automatically.
+2. **Poses** — camera poses are recovered with bundled [COLMAP] (features +
+   matching) and [GLOMAP] (global mapping) builds, with live progress and
+   logs in the app. No system-wide installs needed
+   (`scripts/fetch-sfm.sh` fetches CPU builds into `vendor/`).
+3. **Train** — a 3D Gaussian splat is trained on the GPU via [brush]
+   (burn/wgpu — works on any Vulkan-capable GPU, no CUDA required), with a
+   live splat preview, PSNR/SSIM metrics, and pause/resume/stop control.
+4. **Export** — save the result as standard binary **PLY** or compact
+   **[SPZ]**, loadable in the wide ecosystem of Gaussian-splat viewers.
+
+Everything is a plain directory on disk (`project.json`, `images/`,
+`sparse/`, `checkpoints/`), so intermediate results are inspectable and
+reusable with other 3DGS tooling.
+
+[COLMAP]: https://colmap.github.io
+[GLOMAP]: https://github.com/colmap/glomap
+[brush]: https://github.com/ArthurBrussee/brush
+[SPZ]: https://github.com/nianticlabs/spz
+
+## Install / build
+
+There are no packaged builds yet (Flatpak is on the roadmap). To build from
+source you need Rust (edition 2024), GTK4 + libadwaita, and GStreamer
+development packages — see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for
+the full prerequisite list and troubleshooting. In short:
+
+```sh
+git clone https://github.com/silkepilon/OpenGaussian
+cd OpenGaussian
+scripts/fetch-sfm.sh        # bundled COLMAP + GLOMAP into vendor/sfm
+cargo run --release
+```
+
+## Quickstart
+
+1. Launch OpenGaussian and create a project (a folder that will hold
+   everything the pipeline produces).
+2. **Import**: drop in 20–200 photos of a scene (or a video walkthrough).
+   Move around the subject as you capture — parallax is what makes the
+   reconstruction work; avoid pure rotation from one spot.
+3. **Poses**: pick the matcher (*Sequential* for video frames, *Exhaustive*
+   for unordered photos) and run it. You want most of your images
+   registered; if too few register, capture with more overlap.
+4. **Train**: start training and watch the splat take shape in the live
+   preview. The defaults (30k steps) give good quality; a few thousand
+   steps is enough for a rough preview. PSNR/SSIM curves show convergence.
+5. **Export**: save as PLY (interoperable, big) or SPZ (compressed) and
+   drop the file into any splat viewer.
+
+## Roadmap
+
+| Milestone | Theme                                                              |
+| --------- | ------------------------------------------------------------------ |
+| **M1**    | v1 pipeline: import → poses → train → export (this release)        |
+| **M2**    | Camera-path waypoints and video export of splat flythroughs        |
+| **M3**    | Advanced training profiles (quality/speed presets, more knobs)     |
+| **M4**    | Flatpak packaging and Flathub release                              |
+
+## Testing
+
+`cargo test --workspace` runs GPU-free unit tests. A full end-to-end
+pipeline test (real photos → SfM → GPU training → export) is gated behind
+`--ignored`; see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#running-tests)
+for how to fetch the small test dataset and run it.
+
+## License
+
+OpenGaussian is free software, licensed under the
+**GNU General Public License v3.0 or later** (GPL-3.0-or-later).
+
+It stands on:
+
+- [brush] — Gaussian-splat training/rendering, **Apache-2.0**;
+- [COLMAP] — feature extraction & matching, **new BSD (BSD-3-Clause)**;
+- [GLOMAP] — global structure-from-motion, **BSD-3-Clause**.
+
+COLMAP and GLOMAP are not linked in; they are separate executables invoked
+as subprocesses (fetched by `scripts/fetch-sfm.sh`, not distributed with
+this repository).

@@ -180,16 +180,19 @@ These ignored tiers depend on one or more of:
   `scripts/fetch-sfm.sh`) — for tests that actually shell out to COLMAP/
   GLOMAP.
 - `$OPENGAUSSIAN_TEST_DATASET` — an environment variable pointing at a
-  local directory of sample video/image data for end-to-end pipeline tests
-  that need real input beyond synthetic fixtures.
+  local dataset directory containing an `images/` folder of real photos.
+  `scripts/fetch-test-dataset.sh` provides one: it downloads a small
+  (~34 MB) 30-image subset of the Mip-NeRF 360 "kitchen" capture into
+  `vendor/testdata/kitchen` (idempotent; prints `dataset OK` when ready).
 
 Run `scripts/fetch-sfm.sh` and set the relevant environment variable(s)
 before running the ignored tier(s), e.g.:
 
 ```sh
 scripts/fetch-sfm.sh
+scripts/fetch-test-dataset.sh
 OPENGAUSSIAN_SFM_DIR="$PWD/vendor/sfm/bin" \
-OPENGAUSSIAN_TEST_DATASET=/path/to/sample-dataset \
+OPENGAUSSIAN_TEST_DATASET="$PWD/vendor/testdata/kitchen" \
   cargo test --workspace -- --ignored
 ```
 
@@ -197,3 +200,21 @@ Tests that need a capability that isn't present (missing GPU, unset env
 var, missing GStreamer plugin element) are expected to skip themselves
 gracefully rather than fail — see `crates/og-io/tests/video_extract.rs` for
 the pattern.
+
+### End-to-end pipeline test
+
+`tests-e2e` is a test-only workspace member holding the v1 acceptance
+test: import → SfM (COLMAP + GLOMAP subprocesses) → GPU training (brush)
+→ PLY + SPZ export, asserting registration rate, eval PSNR, and export
+sanity along the way. It needs everything from the list above (GPU, SfM
+binaries, test dataset) and takes a few minutes:
+
+```sh
+scripts/fetch-sfm.sh
+scripts/fetch-test-dataset.sh
+OPENGAUSSIAN_TEST_DATASET="$PWD/vendor/testdata/kitchen" \
+  cargo test -p tests-e2e -- --ignored --nocapture
+```
+
+Run it with `RUST_LOG=info` to also see which wgpu adapter burn picked
+for training (relevant on hybrid iGPU + dGPU laptops).
