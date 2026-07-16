@@ -1,0 +1,159 @@
+# Developing OpenGaussian
+
+OpenGaussian is a GNOME (GTK4 + libadwaita) app for turning short video clips
+into 3D Gaussian splats, built as a Rust Cargo workspace.
+
+## Prerequisites
+
+### Rust
+
+Stable Rust via [rustup](https://rustup.rs/). No pinned toolchain file is
+currently checked in; `cargo build` / `cargo test` against `stable` is
+sufficient (this workspace was developed against `rustc 1.95`).
+
+```sh
+rustup toolchain install stable
+rustup default stable
+```
+
+### GTK4 + libadwaita
+
+The UI (`apps/opengaussian`) targets GTK4 and libadwaita. Install the
+development headers so the GTK/adwaita crates can link:
+
+```sh
+# Fedora
+sudo dnf install gtk4-devel libadwaita-devel
+
+# Debian/Ubuntu
+sudo apt install libgtk-4-dev libadwaita-1-dev
+```
+
+### GStreamer
+
+`og-io` (video frame extraction) links against GStreamer at build time and
+needs the core + base development headers:
+
+```sh
+# Fedora
+sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel
+
+# Debian/Ubuntu
+sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+```
+
+These were required to build `og-io` — without them, `cargo build`/`cargo
+test` fails at the `gstreamer-sys`/`gstreamer-app-sys` link step.
+
+At **runtime**, `og-io`'s integration test
+(`crates/og-io/tests/video_extract.rs`) builds a small H.264/MP4 test clip
+using the `videotestsrc`, `x264enc`, `mp4mux`, and `filesink` GStreamer
+elements. `x264enc` is not part of the base/good plugin sets on Fedora — it
+ships in the "ugly" plugin set:
+
+```sh
+# Fedora
+sudo dnf install gstreamer1-plugins-good gstreamer1-plugins-ugly-free
+
+# Debian/Ubuntu
+sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly
+```
+
+If these plugin elements are missing, the test detects it and **skips
+itself** (prints a `SKIP:` note to stderr and returns early) rather than
+failing — so a missing codec plugin will not break `cargo test`, but you
+won't get real coverage of the extraction path either.
+
+### SfM binaries (COLMAP + GLOMAP)
+
+Structure-from-motion (camera pose estimation) is driven by bundled COLMAP
+and GLOMAP binaries, invoked as subprocesses by `og-sfm`. Fetch CUDA-free
+conda-forge builds of both into `vendor/sfm` with:
+
+```sh
+scripts/fetch-sfm.sh
+```
+
+This is idempotent — safe to re-run. It downloads a bootstrap `micromamba`
+binary, uses it to solve/install `colmap` and `glomap` from conda-forge
+(pinned to their `cpu_*` build variants — conda-forge also has CUDA builds,
+and the solver will greedily prefer those on a machine with an NVIDIA driver
+installed, which we don't want for a portable dev toolchain), and symlinks
+the resulting executables to:
+
+- `vendor/sfm/bin/colmap`
+- `vendor/sfm/bin/glomap`
+
+Expect roughly a 1 GB download and several minutes to solve/install
+(conda-forge's colmap/glomap pull in Qt, OpenCV-adjacent imaging libs,
+Ceres Solver, etc.). `vendor/` is gitignored — only `scripts/fetch-sfm.sh`
+and this doc are committed; every developer (and CI, once set up) runs the
+script locally to populate `vendor/sfm`.
+
+Sanity-check the install:
+
+```sh
+vendor/sfm/bin/colmap --help
+vendor/sfm/bin/glomap --help
+```
+
+`og-sfm` locates the binaries at runtime using the following discovery
+order (first match wins):
+
+1. `$OPENGAUSSIAN_SFM_DIR` — an explicit directory containing `colmap` and
+   `glomap` (e.g. set this to point at a system install or an alternate
+   vendor location).
+2. A `vendor/sfm/bin` directory relative to the running executable (covers
+   packaged/installed builds that ship their own vendor tree next to the
+   binary).
+3. `vendor/sfm/bin` at the workspace root (covers the normal local dev
+   loop after running `scripts/fetch-sfm.sh` from a `cargo run`/`cargo
+   test` invocation).
+4. `colmap` / `glomap` resolved from `$PATH` (covers a system package
+   install of either tool).
+
+## Building
+
+```sh
+cargo build --workspace
+```
+
+## Running tests
+
+The default test run needs no GPU and no SfM binaries:
+
+```sh
+cargo test --workspace
+```
+
+Some tests are marked `#[ignore]` because they need extra hardware or
+external state that isn't available in a plain checkout:
+
+```sh
+cargo test --workspace -- --ignored
+```
+
+These ignored tiers depend on one or more of:
+
+- A GPU (for `og-train`/`og-viewer` splat training and rendering paths).
+- `$OPENGAUSSIAN_SFM_DIR` (or a `vendor/sfm/bin` populated via
+  `scripts/fetch-sfm.sh`) — for tests that actually shell out to COLMAP/
+  GLOMAP.
+- `$OPENGAUSSIAN_TEST_DATASET` — an environment variable pointing at a
+  local directory of sample video/image data for end-to-end pipeline tests
+  that need real input beyond synthetic fixtures.
+
+Run `scripts/fetch-sfm.sh` and set the relevant environment variable(s)
+before running the ignored tier(s), e.g.:
+
+```sh
+scripts/fetch-sfm.sh
+OPENGAUSSIAN_SFM_DIR="$PWD/vendor/sfm/bin" \
+OPENGAUSSIAN_TEST_DATASET=/path/to/sample-dataset \
+  cargo test --workspace -- --ignored
+```
+
+Tests that need a capability that isn't present (missing GPU, unset env
+var, missing GStreamer plugin element) are expected to skip themselves
+gracefully rather than fail — see `crates/og-io/tests/video_extract.rs` for
+the pattern.
