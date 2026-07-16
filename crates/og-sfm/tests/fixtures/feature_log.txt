@@ -1,0 +1,25 @@
+Warning: Ignoring XDG_SESSION_TYPE=wayland on Gnome. Use QT_QPA_PLATFORM=wayland to run on Wayland anyway.
+I20260716 13:05:07.311566 140692307300352 misc.cc:44] 
+==============================================================================
+Feature extraction
+==============================================================================
+I20260716 13:05:07.317185 140691678076928 sift.cc:721] Creating SIFT GPU feature extractor
+I20260716 13:05:07.553131 140691669684224 feature_extraction.cc:258] Processed file [1/3]
+I20260716 13:05:07.553177 140691669684224 feature_extraction.cc:261]   Name:            frame_000.jpg
+I20260716 13:05:07.553178 140691669684224 feature_extraction.cc:270]   Dimensions:      320 x 240
+I20260716 13:05:07.553179 140691669684224 feature_extraction.cc:273]   Camera:          #1 - OPENCV
+I20260716 13:05:07.553181 140691669684224 feature_extraction.cc:276]   Focal Length:    384.00px
+I20260716 13:05:07.553186 140691669684224 feature_extraction.cc:280]   Features:        590
+I20260716 13:05:07.580340 140691669684224 feature_extraction.cc:258] Processed file [2/3]
+I20260716 13:05:07.580355 140691669684224 feature_extraction.cc:261]   Name:            frame_001.jpg
+I20260716 13:05:07.580356 140691669684224 feature_extraction.cc:270]   Dimensions:      320 x 240
+I20260716 13:05:07.580357 140691669684224 feature_extraction.cc:273]   Camera:          #1 - OPENCV
+I20260716 13:05:07.580359 140691669684224 feature_extraction.cc:276]   Focal Length:    384.00px
+I20260716 13:05:07.580363 140691669684224 feature_extraction.cc:280]   Features:        675
+I20260716 13:05:07.605087 140691669684224 feature_extraction.cc:258] Processed file [3/3]
+I20260716 13:05:07.605114 140691669684224 feature_extraction.cc:261]   Name:            frame_002.jpg
+I20260716 13:05:07.605115 140691669684224 feature_extraction.cc:270]   Dimensions:      320 x 240
+I20260716 13:05:07.605116 140691669684224 feature_extraction.cc:273]   Camera:          #1 - OPENCV
+I20260716 13:05:07.605117 140691669684224 feature_extraction.cc:276]   Focal Length:    384.00px
+I20260716 13:05:07.605122 140691669684224 feature_extraction.cc:280]   Features:        677
+I20260716 13:05:07.605787 140692307300352 timer.cc:91] Elapsed time: 0.005 [minutes]

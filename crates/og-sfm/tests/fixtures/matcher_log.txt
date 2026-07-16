@@ -1,0 +1,24 @@
+Warning: Ignoring XDG_SESSION_TYPE=wayland on Gnome. Use QT_QPA_PLATFORM=wayland to run on Wayland anyway.
+I20260716 13:05:07.786973 140622681858048 misc.cc:44] 
+==============================================================================
+Feature matching
+==============================================================================
+I20260716 13:05:07.787516 140622329540608 sift.cc:1426] Creating SIFT GPU feature matcher
+I20260716 13:05:07.835426 140622681858048 pairing.cc:168] Generating exhaustive image pairs...
+I20260716 13:05:07.835438 140622681858048 pairing.cc:201] Matching block [1/1, 1/1]
+I20260716 13:05:07.851256 140622681858048 feature_matching.cc:46] in 0.016s
+I20260716 13:05:07.851301 140622681858048 timer.cc:91] Elapsed time: 0.001 [minutes]
+Warning: Ignoring XDG_SESSION_TYPE=wayland on Gnome. Use QT_QPA_PLATFORM=wayland to run on Wayland anyway.
+I20260716 13:05:31.662221 140122930540544 misc.cc:44] 
+==============================================================================
+Feature matching
+==============================================================================
+I20260716 13:05:31.663093 140122922147840 sift.cc:1426] Creating SIFT GPU feature matcher
+I20260716 13:05:31.689666 140122930540544 pairing.cc:389] Generating sequential image pairs...
+I20260716 13:05:31.689748 140122930540544 pairing.cc:433] Matching image [1/3]
+I20260716 13:05:31.689764 140122930540544 feature_matching.cc:46] in 0.000s
+I20260716 13:05:31.689772 140122930540544 pairing.cc:433] Matching image [2/3]
+I20260716 13:05:31.689776 140122930540544 feature_matching.cc:46] in 0.000s
+I20260716 13:05:31.689779 140122930540544 pairing.cc:433] Matching image [3/3]
+I20260716 13:05:31.689781 140122930540544 feature_matching.cc:46] in 0.000s
+I20260716 13:05:31.689784 140122930540544 timer.cc:91] Elapsed time: 0.000 [minutes]

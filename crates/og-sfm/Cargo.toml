@@ -5,3 +5,12 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+colmap-reader = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+serial_test = { workspace = true }
+tempfile = { workspace = true }

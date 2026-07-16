@@ -98,19 +98,25 @@ vendor/sfm/bin/glomap --help
 ```
 
 `og-sfm` locates the binaries at runtime using the following discovery
-order (first match wins):
+order (first match wins; both binaries must resolve from the same tier):
 
-1. `$OPENGAUSSIAN_SFM_DIR` — an explicit directory containing `colmap` and
-   `glomap` (e.g. set this to point at a system install or an alternate
-   vendor location).
-2. A `vendor/sfm/bin` directory relative to the running executable (covers
-   packaged/installed builds that ship their own vendor tree next to the
-   binary).
-3. `vendor/sfm/bin` at the workspace root (covers the normal local dev
-   loop after running `scripts/fetch-sfm.sh` from a `cargo run`/`cargo
-   test` invocation).
-4. `colmap` / `glomap` resolved from `$PATH` (covers a system package
-   install of either tool).
+1. `$OPENGAUSSIAN_SFM_DIR` — an explicit directory containing executable
+   `colmap` and `glomap`, either under a `bin/` subdirectory
+   (`$OPENGAUSSIAN_SFM_DIR/bin/colmap`, matching the `vendor/sfm` layout)
+   or directly inside it (e.g. a system install or an alternate vendor
+   location). When this variable is set it is authoritative: if the
+   binaries aren't found there, discovery fails immediately instead of
+   falling through to the tiers below.
+2. `<exe_dir>/../vendor/sfm/bin` relative to the running executable
+   (covers packaged/installed builds that ship their own vendor tree next
+   to the binary).
+3. A `vendor/sfm/bin` directory found by walking up the ancestors of the
+   current working directory, then of the executable's directory (covers
+   the normal local dev loop after running `scripts/fetch-sfm.sh` — a
+   `cargo run`/`cargo test` executable lives in `<workspace>/target/…`).
+4. `colmap` / `glomap` resolved from `$PATH` via a which-style scan
+   (covers a system package install; both tools must be on `$PATH`, though
+   not necessarily in the same entry).
 
 ## Building
 

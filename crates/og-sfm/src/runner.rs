@@ -1,0 +1,203 @@
+//! Async pipeline runner: feature extraction → matching → mapping.
+//!
+//! Each phase spawns a subprocess ([COLMAP] twice, then [GLOMAP]), merges
+//! its stdout and stderr line streams, forwards every raw line as
+//! [`SfmEvent::Log`], and surfaces `[done/total]` counters as
+//! [`SfmEvent::Progress`]. After mapping, the resulting
+//! `<sparse_out>/0/images.bin` is read back with `colmap-reader` to count
+//! how many input images were registered.
+//!
+//! [COLMAP]: https://colmap.github.io
+//! [GLOMAP]: https://github.com/colmap/glomap
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::process::Stdio;
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::progress::parse_line;
+use crate::{Matcher, SfmBinaries, SfmError, SfmEvent, SfmPhase, SfmResult};
+
+/// How many trailing stderr lines to keep for [`SfmError::ProcessFailed`].
+const STDERR_TAIL_LINES: usize = 20;
+
+/// Image file extensions counted as pipeline input (matches what COLMAP's
+/// feature extractor will pick up from our flat frame directories).
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "tif", "tiff", "bmp"];
+
+/// Run the full SfM pipeline: `colmap feature_extractor`, `colmap
+/// {sequential,exhaustive}_matcher`, `glomap mapper`.
+///
+/// * `images_dir` — flat directory of input images.
+/// * `database` — path for the COLMAP feature/match database (created).
+/// * `sparse_out` — output directory; the mapper writes the model to
+///   `<sparse_out>/0/`.
+/// * `events` — receives [`SfmEvent`]s; a lagging or dropped receiver
+///   never fails the run.
+/// * `cancel` — cooperative cancellation; the running child process is
+///   killed and [`SfmError::Cancelled`] returned.
+///
+/// No GPU flags are passed: COLMAP autodetects, and the bundled
+/// conda-forge build may be CPU-only, which is acceptable.
+pub async fn run_sfm(
+    bins: &SfmBinaries,
+    images_dir: &Path,
+    database: &Path,
+    sparse_out: &Path,
+    matcher: Matcher,
+    events: mpsc::Sender<SfmEvent>,
+    cancel: CancellationToken,
+) -> Result<SfmResult, SfmError> {
+    let total = count_input_images(images_dir)?;
+    tokio::fs::create_dir_all(sparse_out).await?;
+
+    tracing::info!(images = total, "starting SfM pipeline");
+
+    let mut cmd = Command::new(&bins.colmap);
+    cmd.arg("feature_extractor")
+        .arg("--database_path")
+        .arg(database)
+        .arg("--image_path")
+        .arg(images_dir)
+        .arg("--ImageReader.single_camera")
+        .arg("1")
+        .arg("--ImageReader.camera_model")
+        .arg("OPENCV");
+    run_phase(cmd, SfmPhase::Features, &events, &cancel).await?;
+
+    let matcher_cmd = match matcher {
+        Matcher::Sequential => "sequential_matcher",
+        Matcher::Exhaustive => "exhaustive_matcher",
+    };
+    let mut cmd = Command::new(&bins.colmap);
+    cmd.arg(matcher_cmd).arg("--database_path").arg(database);
+    run_phase(cmd, SfmPhase::Matching, &events, &cancel).await?;
+
+    let mut cmd = Command::new(&bins.glomap);
+    cmd.arg("mapper")
+        .arg("--database_path")
+        .arg(database)
+        .arg("--image_path")
+        .arg(images_dir)
+        .arg("--output_path")
+        .arg(sparse_out);
+    run_phase(cmd, SfmPhase::Mapping, &events, &cancel).await?;
+
+    let registered = count_registered(&sparse_out.join("0").join("images.bin")).await?;
+    tracing::info!(registered, total, "SfM pipeline finished");
+
+    if registered < 3 || u64::from(registered) * 5 < u64::from(total) {
+        return Err(SfmError::TooFewRegistered { registered, total });
+    }
+    Ok(SfmResult { registered, total })
+}
+
+/// Count image files (by extension) directly inside `images_dir`.
+fn count_input_images(images_dir: &Path) -> Result<u32, SfmError> {
+    let mut count = 0u32;
+    for entry in std::fs::read_dir(images_dir)? {
+        let path = entry?.path();
+        let is_image = path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+        if is_image {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Read `images.bin` of the reconstructed model and count registered images.
+async fn count_registered(images_bin: &Path) -> Result<u32, SfmError> {
+    let file = tokio::fs::File::open(images_bin).await?;
+    let images = colmap_reader::read_images(BufReader::new(file), true, false).await?;
+    Ok(images.len() as u32)
+}
+
+/// Spawn one pipeline subprocess and pump its output until it exits.
+///
+/// stdout and stderr are consumed concurrently line-by-line; each line is
+/// forwarded as [`SfmEvent::Log`], and any line with a `[done/total]`
+/// counter additionally as [`SfmEvent::Progress`]. The last
+/// [`STDERR_TAIL_LINES`] stderr lines are retained for error reporting.
+async fn run_phase(
+    mut cmd: Command,
+    phase: SfmPhase,
+    events: &mpsc::Sender<SfmEvent>,
+    cancel: &CancellationToken,
+) -> Result<(), SfmError> {
+    if cancel.is_cancelled() {
+        return Err(SfmError::Cancelled);
+    }
+
+    tracing::info!(%phase, ?cmd, "spawning");
+    send(events, SfmEvent::Phase(phase)).await;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout piped")).lines();
+    let mut stderr = BufReader::new(child.stderr.take().expect("stderr piped")).lines();
+    let (mut stdout_done, mut stderr_done) = (false, false);
+    let mut tail: VecDeque<String> = VecDeque::with_capacity(STDERR_TAIL_LINES);
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                tracing::info!(%phase, "cancelled; killing child");
+                // kill() also reaps the child, so no zombie is left behind.
+                child.kill().await.ok();
+                return Err(SfmError::Cancelled);
+            }
+            line = stdout.next_line(), if !stdout_done => match line? {
+                Some(line) => forward_line(&line, events).await,
+                None => stdout_done = true,
+            },
+            line = stderr.next_line(), if !stderr_done => match line? {
+                Some(line) => {
+                    if tail.len() == STDERR_TAIL_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line.clone());
+                    forward_line(&line, events).await;
+                }
+                None => stderr_done = true,
+            },
+            status = child.wait(), if stdout_done && stderr_done => {
+                let status = status?;
+                if !status.success() {
+                    tracing::warn!(%phase, %status, "subprocess failed");
+                    return Err(SfmError::ProcessFailed {
+                        phase,
+                        stderr_tail: tail.make_contiguous().join("\n"),
+                    });
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Forward one output line: always as `Log`, plus `Progress` if it carries
+/// a `[done/total]` counter.
+async fn forward_line(line: &str, events: &mpsc::Sender<SfmEvent>) {
+    if let Some((done, total)) = parse_line(line) {
+        send(events, SfmEvent::Progress { done, total }).await;
+    }
+    send(events, SfmEvent::Log(line.to_owned())).await;
+}
+
+/// Send an event, ignoring a dropped receiver — event delivery is
+/// best-effort and must never fail the pipeline.
+async fn send(events: &mpsc::Sender<SfmEvent>, event: SfmEvent) {
+    let _ = events.send(event).await;
+}
