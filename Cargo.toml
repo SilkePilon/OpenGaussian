@@ -32,6 +32,14 @@ tracing = "0.1"
 tempfile = "3"
 serial_test = "3"
 flate2 = "1"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+# Resolves to ArthurBrussee's fork (v29.0.99) via the [patch] tables below —
+# the same tree brush/burn/cubecl use, so wgpu handles can be shared with burn.
+wgpu = "29"
+# Must match brush's own burn pin (git main, locked in Cargo.lock) so the
+# graph stays on a single burn tree. Only used to name `WgpuDevice`.
+burn-wgpu = { git = "https://github.com/tracel-ai/burn", branch = "main" }
 
 # brush — pinned rev, see Global Constraints
 brush-render = { git = "https://github.com/ArthurBrussee/brush", rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0" }

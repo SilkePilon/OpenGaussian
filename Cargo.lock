@@ -5205,6 +5205,20 @@ dependencies = [
 [[package]]
 name = "og-viewer"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "brush-render",
+ "burn-wgpu",
+ "bytemuck",
+ "colmap-reader",
+ "glam",
+ "og-train",
+ "pollster",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wgpu",
+]
 
 [[package]]
 name = "once_cell"

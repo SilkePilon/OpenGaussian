@@ -5,3 +5,17 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
+brush-render = { workspace = true }
+burn-wgpu = { workspace = true }
+bytemuck = { workspace = true }
+colmap-reader = { workspace = true }
+glam = { workspace = true }
+og-train = { path = "../og-train" }
+pollster = { workspace = true }
+tracing = { workspace = true }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }
