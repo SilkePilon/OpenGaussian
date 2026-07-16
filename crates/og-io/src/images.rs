@@ -14,9 +14,15 @@ const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 /// extensions are recorded in [`ImportReport::skipped`] rather than
 /// aborting the import.
 ///
-/// Returns [`ImportError::NoImages`] if no supported images were found
-/// among `sources` (including when `sources` is empty).
+/// Returns [`ImportError::NoImages`] only if `sources` is empty. A
+/// non-empty source list where every file was skipped returns
+/// `Ok(report)` with `imported == 0` and the skip reasons populated,
+/// so callers can explain why nothing was imported.
 pub fn import_images(sources: &[PathBuf], dest_dir: &Path) -> Result<ImportReport, ImportError> {
+    if sources.is_empty() {
+        return Err(ImportError::NoImages);
+    }
+
     let mut sorted: Vec<&PathBuf> = sources.iter().collect();
     sorted.sort();
 
@@ -53,10 +59,6 @@ pub fn import_images(sources: &[PathBuf], dest_dir: &Path) -> Result<ImportRepor
         std::fs::copy(src, &dest_path)?;
         next_index += 1;
         report.imported += 1;
-    }
-
-    if report.imported == 0 {
-        return Err(ImportError::NoImages);
     }
 
     Ok(report)
@@ -108,16 +110,24 @@ mod tests {
     }
 
     #[test]
-    fn all_unsupported_sources_is_also_a_no_images_error() {
+    fn all_unsupported_sources_returns_report_with_skip_reasons() {
         let src_dir = tempdir().unwrap();
         let dest_dir = tempdir().unwrap();
 
         let notes = src_dir.path().join("notes.txt");
         fs::write(&notes, b"not an image").unwrap();
 
-        let sources = vec![notes];
-        let err = import_images(&sources, dest_dir.path()).unwrap_err();
-        assert!(matches!(err, ImportError::NoImages));
+        let sources = vec![notes.clone()];
+        let report = import_images(&sources, dest_dir.path())
+            .expect("non-empty sources should not error even if all are skipped");
+
+        assert_eq!(report.imported, 0);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].0, notes);
+        assert!(
+            !report.skipped[0].1.is_empty(),
+            "skip reason must be present"
+        );
     }
 
     #[test]

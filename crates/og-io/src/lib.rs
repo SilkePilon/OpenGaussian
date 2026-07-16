@@ -20,7 +20,7 @@ pub struct ImportReport {
 /// are added here as later tasks (video decode, smart sampling) land.
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
-    #[error("no supported images found in source list")]
+    #[error("no source images provided")]
     NoImages,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
