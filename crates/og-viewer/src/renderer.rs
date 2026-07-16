@@ -66,7 +66,11 @@ async fn pick_adapter(instance: &wgpu::Instance) -> anyhow::Result<wgpu::Adapter
         tracing::info!(info = ?a.get_info(), "gpu adapter available");
     }
 
-    if let Ok(wanted) = std::env::var("OPENGAUSSIAN_GPU") {
+    // An empty value must NOT act as an override: `contains("")` matches
+    // every adapter, which silently defeated discrete-first ranking.
+    if let Ok(wanted) = std::env::var("OPENGAUSSIAN_GPU")
+        && !wanted.trim().is_empty()
+    {
         let wanted_lc = wanted.to_lowercase();
         if let Some(a) = adapters
             .iter()

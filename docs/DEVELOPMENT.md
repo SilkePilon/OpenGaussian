@@ -134,8 +134,17 @@ automatic choice.
 
 Note: GTK itself composites the UI on the desktop's default GPU (usually
 the iGPU on hybrid laptops) — seeing iGPU activity in a system monitor is
-normal and does not mean splat training runs there. COLMAP/GLOMAP pose
-estimation is CPU-only by design (portable conda-forge builds).
+normal and does not mean splat training runs there.
+
+COLMAP's SIFT feature extraction and matching use SiftGPU via OpenGL even
+in the CUDA-free builds we bundle, and OpenGL defaults to the integrated
+GPU on hybrid laptops. This stage lasts seconds-to-minutes and is
+otherwise CPU-dominated, so that default is left alone: forcing PRIME
+offload crashed SiftGPU's GL context creation on a tested
+Wayland + NVIDIA-proprietary setup. `OPENGAUSSIAN_SFM_GPU_OFFLOAD=1`
+opts in to setting `__NV_PRIME_RENDER_OFFLOAD`/`__GLX_VENDOR_LIBRARY_NAME`
+/`DRI_PRIME` on the COLMAP subprocesses if your driver stack handles it.
+GLOMAP mapping is pure CPU.
 
 ## Dependency pinning (brush / burn / wgpu)
 

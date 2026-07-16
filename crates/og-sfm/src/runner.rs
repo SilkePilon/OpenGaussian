@@ -58,6 +58,7 @@ pub async fn run_sfm(
     tracing::info!(images = total, "starting SfM pipeline");
 
     let mut cmd = Command::new(&bins.colmap);
+    prefer_discrete_gpu(&mut cmd);
     cmd.arg("feature_extractor")
         .arg("--database_path")
         .arg(database)
@@ -74,6 +75,7 @@ pub async fn run_sfm(
         Matcher::Exhaustive => "exhaustive_matcher",
     };
     let mut cmd = Command::new(&bins.colmap);
+    prefer_discrete_gpu(&mut cmd);
     cmd.arg(matcher_cmd).arg("--database_path").arg(database);
     run_phase(cmd, SfmPhase::Matching, &events, &cancel).await?;
 
@@ -94,6 +96,34 @@ pub async fn run_sfm(
         return Err(SfmError::TooFewRegistered { registered, total });
     }
     Ok(SfmResult { registered, total })
+}
+
+/// Optionally route this subprocess's OpenGL onto the dedicated card.
+/// COLMAP's SIFT extraction/matching uses SiftGPU via OpenGL even in
+/// CUDA-free builds, and OpenGL defaults to the integrated GPU on hybrid
+/// laptops. Forcing PRIME offload is OPT-IN via
+/// `OPENGAUSSIAN_SFM_GPU_OFFLOAD=1`: on at least one tested
+/// Wayland + conda-forge-COLMAP + NVIDIA-proprietary setup the forced GLX
+/// vendor made SiftGPU's context creation abort (SIGABRT), while the
+/// default (iGPU) path completes a 30-image extraction in seconds — so the
+/// safe default is to leave the driver's choice alone. Values already
+/// present in the environment are respected either way.
+fn prefer_discrete_gpu(cmd: &mut Command) {
+    let opted_in = std::env::var("OPENGAUSSIAN_SFM_GPU_OFFLOAD")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !opted_in {
+        return;
+    }
+    for (key, value) in [
+        ("__NV_PRIME_RENDER_OFFLOAD", "1"),
+        ("__GLX_VENDOR_LIBRARY_NAME", "nvidia"),
+        ("DRI_PRIME", "1"),
+    ] {
+        if std::env::var_os(key).is_none() {
+            cmd.env(key, value);
+        }
+    }
 }
 
 /// Count image files (by extension) directly inside `images_dir`.
