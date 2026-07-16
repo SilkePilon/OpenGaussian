@@ -91,13 +91,14 @@ mod imp {
             sidebar_toolbar.set_content(Some(&self.stage_list));
             let sidebar_page = adw::NavigationPage::new(&sidebar_toolbar, "Pipeline");
 
-            // --- Content: placeholder status page per stage (Tasks 13-16) ---
-            for stage in Stage::all() {
+            // --- Content: real Import panel (Task 13) + placeholder status
+            // pages for the remaining stages (Tasks 14-16) ---
+            let import_panel = crate::stages::import::ImportPanel::new();
+            self.content_stack
+                .add_named(&import_panel, Some(&Stage::Import.to_string()));
+            for stage in [Stage::Poses, Stage::Train, Stage::Export] {
                 let (icon, blurb) = match stage {
-                    Stage::Import => (
-                        "folder-pictures-symbolic",
-                        "Add photos or a video to the project.",
-                    ),
+                    Stage::Import => unreachable!("import has a real panel"),
                     Stage::Poses => (
                         "camera-photo-symbolic",
                         "Recover camera poses from the imported images.",
@@ -232,7 +233,6 @@ impl Window {
 
     /// The current project, if one is loaded. Shared handle: stage panels
     /// mutate it and call [`Window::refresh_stage_statuses`] afterwards.
-    #[allow(dead_code)] // consumed by the stage panels (Tasks 13-16)
     pub fn project(&self) -> Option<Rc<RefCell<Project>>> {
         self.imp().project.borrow().clone()
     }
@@ -293,9 +293,14 @@ impl Window {
         self.imp().viewport.clone()
     }
 
+    /// Show a transient toast over whatever view is active.
+    pub fn show_toast(&self, message: &str) {
+        self.imp().toast_overlay.add_toast(adw::Toast::new(message));
+    }
+
     /// Show a transient error toast over whatever view is active.
     pub fn show_error_toast(&self, message: &str) {
-        self.imp().toast_overlay.add_toast(adw::Toast::new(message));
+        self.show_toast(message);
     }
 
     /// Debug-build-only actions: "Random splats" fills the viewport with a

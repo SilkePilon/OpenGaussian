@@ -5502,6 +5502,7 @@ dependencies = [
  "gtk4",
  "libadwaita",
  "og-core",
+ "og-io",
  "og-train",
  "og-viewer",
  "rand 0.10.2",

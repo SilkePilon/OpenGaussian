@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 og-core = { path = "../../crates/og-core" }
+og-io = { path = "../../crates/og-io" }
 og-train = { path = "../../crates/og-train" }
 og-viewer = { path = "../../crates/og-viewer" }
 # Debug "Random splats" action + naming the shared burn device.

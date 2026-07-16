@@ -6,6 +6,7 @@
 
 mod app;
 mod recents;
+mod stages;
 mod viewport;
 mod welcome;
 mod window;
