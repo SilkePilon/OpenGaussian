@@ -39,7 +39,7 @@ OpenGaussian is a GNOME-native Gaussian splatting studio for Linux, written in R
 | `og-io` | Import: image loading, GStreamer video decode, smart frame extraction (sharpness scoring, interval sampling). Export: PLY, SPZ. | gstreamer, image |
 | `og-sfm` | Drives bundled COLMAP + GLOMAP binaries as subprocesses. Parses COLMAP sparse model (cameras.bin, images.bin, points3D.bin). Progress parsing from stdout. | — |
 | `og-train` | Wraps brush training. Training loop control (start/pause/resume/stop), checkpointing, live splat snapshots over channel, loss/PSNR metrics stream. | brush-train, brush-render, burn |
-| `og-viewer` | Real-time renderer: splats + sparse points + camera frusta. wgpu offscreen render, presented in GTK via dmabuf + `GraphicsOffload` (GTK 4.14+, zero-copy). Orbit and fly camera controls. | brush-render, wgpu |
+| `og-viewer` | Real-time renderer: splats + sparse points + camera frusta. wgpu offscreen render; v1 presents via CPU readback into `GdkMemoryTexture` (portable). Zero-copy dmabuf + `GraphicsOffload` is a planned optimization (milestone 4). Orbit and fly camera controls. | brush-render, wgpu |
 
 Unit boundaries: each crate exposes a small public API; `og-core` defines stage traits so the UI never talks to COLMAP or brush directly. `og-sfm` and `og-train` are replaceable behind those traits (future CUDA backend slots in here).
 
