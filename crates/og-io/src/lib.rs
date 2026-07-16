@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 pub mod images;
 pub mod sharpness;
+pub mod video;
 
 /// Outcome of an import operation: how many files were imported, and which
 /// were skipped (with a human-readable reason).
@@ -25,4 +26,11 @@ pub enum ImportError {
     NoImages,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// GStreamer initialization or pipeline construction/state failure.
+    #[error("gstreamer: {0}")]
+    Gst(String),
+    /// The video decoded but produced unusable data (bad caps, no
+    /// frames, malformed buffers).
+    #[error("decode: {0}")]
+    Decode(String),
 }

@@ -25,6 +25,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "process", "io-u
 tokio-stream = "0.1"
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+gstreamer = "0.25"
+gstreamer-app = "0.25"
 tracing = "0.1"
 tempfile = "3"
 
