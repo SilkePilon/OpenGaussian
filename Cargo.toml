@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/og-core",
+    "crates/og-io",
+    "crates/og-sfm",
+    "crates/og-train",
+    "crates/og-viewer",
+    "apps/opengaussian",
+]
+default-members = ["apps/opengaussian"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/silkepilon/OpenGaussian"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "process", "io-util", "macros", "fs", "time"] }
+tokio-stream = "0.1"
+glam = "0.30"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+tracing = "0.1"
+tempfile = "3"
+
+# brush — pinned rev, see Global Constraints
+brush-render = { git = "https://github.com/ArthurBrussee/brush", rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0" }
+brush-train = { git = "https://github.com/ArthurBrussee/brush", rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0" }
+brush-process = { git = "https://github.com/ArthurBrussee/brush", rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0" }
+brush-dataset = { git = "https://github.com/ArthurBrussee/brush", rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0" }
+brush-serde = { git = "https://github.com/ArthurBrussee/brush", rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0" }
+brush-vfs = { git = "https://github.com/ArthurBrussee/brush", rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0" }
+colmap-reader = { git = "https://github.com/ArthurBrussee/brush", rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
