@@ -91,18 +91,17 @@ mod imp {
             sidebar_toolbar.set_content(Some(&self.stage_list));
             let sidebar_page = adw::NavigationPage::new(&sidebar_toolbar, "Pipeline");
 
-            // --- Content: real Import panel (Task 13) + placeholder status
-            // pages for the remaining stages (Tasks 14-16) ---
+            // --- Content: real Import (Task 13) + Poses (Task 14) panels +
+            // placeholder status pages for the remaining stages (Tasks 15-16) ---
             let import_panel = crate::stages::import::ImportPanel::new();
             self.content_stack
                 .add_named(&import_panel, Some(&Stage::Import.to_string()));
-            for stage in [Stage::Poses, Stage::Train, Stage::Export] {
+            let poses_panel = crate::stages::poses::PosesPanel::new();
+            self.content_stack
+                .add_named(&poses_panel, Some(&Stage::Poses.to_string()));
+            for stage in [Stage::Train, Stage::Export] {
                 let (icon, blurb) = match stage {
-                    Stage::Import => unreachable!("import has a real panel"),
-                    Stage::Poses => (
-                        "camera-photo-symbolic",
-                        "Recover camera poses from the imported images.",
-                    ),
+                    Stage::Import | Stage::Poses => unreachable!("has a real panel"),
                     Stage::Train => (
                         "emblem-system-symbolic",
                         "Train the Gaussian splat on the posed images.",
@@ -226,6 +225,10 @@ impl Window {
         self.set_title(Some(&format!("{} — OpenGaussian", project.meta.name)));
         *self.imp().project.borrow_mut() = Some(Rc::new(RefCell::new(project)));
         self.refresh_stage_statuses();
+        // Drop any previous project's scene, then show this one's sparse
+        // model right away if pose recovery already ran.
+        self.viewport().clear();
+        self.refresh_scene_overlay();
         self.imp().main_stack.set_visible_child_name("pipeline");
         let list = &self.imp().stage_list;
         list.select_row(list.row_at_index(0).as_ref());
@@ -288,9 +291,50 @@ impl Window {
     }
 
     /// The shared 3D viewport shown above every stage panel.
-    #[allow(dead_code)] // consumed by the stage panels (Tasks 13-16)
     pub fn viewport(&self) -> crate::viewport::Viewport {
         self.imp().viewport.clone()
+    }
+
+    /// Rebuild the viewport's sparse-cloud + camera-frusta overlay from the
+    /// project's saved SfM output, clearing it first. `og_viewer::load_sparse`
+    /// reads and parses model files, so it runs on the blocking pool; the
+    /// geometry is applied back on the main context, guarded against the
+    /// project having changed while the load was in flight.
+    pub fn refresh_scene_overlay(&self) {
+        let viewport = self.viewport();
+        viewport.set_scene_overlay(Vec::new(), Vec::new());
+        let Some(project) = self.project() else {
+            return;
+        };
+        let (project_dir, done, sparse0) = {
+            let p = project.borrow();
+            (p.dir.clone(), p.meta.sfm.done, p.sparse_dir().join("0"))
+        };
+        if !done || !sparse0.is_dir() {
+            return;
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::runtime().spawn_blocking(move || {
+            let _ = tx.send(og_viewer::load_sparse(&sparse0));
+        });
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let Some(result) = rx.recv().await else {
+                return;
+            };
+            let Some(win) = weak.upgrade() else { return };
+            if win.project().is_none_or(|p| p.borrow().dir != project_dir) {
+                return; // A different project was opened mid-load.
+            }
+            match result {
+                Ok((points, frusta)) => win.viewport().set_scene_overlay(points, frusta),
+                Err(e) => {
+                    tracing::warn!("sparse overlay load failed: {e:#}");
+                    win.show_error_toast("Could not load the sparse model for display");
+                }
+            }
+        });
     }
 
     /// Show a transient toast over whatever view is active.

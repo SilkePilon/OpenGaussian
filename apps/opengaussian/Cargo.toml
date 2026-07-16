@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 og-core = { path = "../../crates/og-core" }
 og-io = { path = "../../crates/og-io" }
+og-sfm = { path = "../../crates/og-sfm" }
 og-train = { path = "../../crates/og-train" }
 og-viewer = { path = "../../crates/og-viewer" }
 # Debug "Random splats" action + naming the shared burn device.
@@ -17,6 +18,8 @@ rand.workspace = true
 gtk4.workspace = true
 libadwaita.workspace = true
 tokio.workspace = true
+# CancellationToken for the Poses panel's SfM cancel button.
+tokio-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

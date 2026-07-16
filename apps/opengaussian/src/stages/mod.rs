@@ -1,3 +1,4 @@
 //! Stage panels shown below the shared viewport (Tasks 13-16).
 
 pub mod import;
+pub mod poses;
