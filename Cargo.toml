@@ -47,3 +47,22 @@ opt-level = 2
 
 [profile.release]
 lto = "thin"
+
+# brush patches the wgpu family to ArthurBrussee's js-interop fork at ITS
+# workspace root; [patch] tables don't propagate through git dependencies, so
+# we must replicate them here or the graph splits into two incompatible wgpu
+# trees (burn/cubecl's git pin vs the crates-io release brush-process expects).
+# Pinned to the rev brush's own Cargo.lock resolves at brush rev 3b80985.
+[patch.crates-io]
+wgpu       = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+wgpu-core  = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+wgpu-hal   = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+wgpu-types = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+naga       = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+
+[patch."https://github.com/gfx-rs/wgpu.git"]
+wgpu       = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+wgpu-core  = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+wgpu-hal   = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+wgpu-types = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+naga       = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }

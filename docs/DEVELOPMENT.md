@@ -118,6 +118,40 @@ order (first match wins; both binaries must resolve from the same tier):
    (covers a system package install; both tools must be on `$PATH`, though
    not necessarily in the same entry).
 
+## Dependency pinning (brush / burn / wgpu)
+
+Splat training is built on [brush], pinned to an exact git rev in the root
+`Cargo.toml`. Two quirks of brush's own dependency setup have to be
+replicated on our side, and both live in the root `Cargo.toml` /
+`Cargo.lock` — do not "clean up" either without reading this:
+
+- **`[patch]` tables for the wgpu family.** brush patches `wgpu`,
+  `wgpu-core`, `wgpu-hal`, `wgpu-types`, and `naga` to ArthurBrussee's fork
+  at *its* workspace root. Cargo `[patch]` tables do not propagate through
+  git dependencies, so without replicating them here the graph resolves two
+  incompatible wgpu trees (burn/cubecl's git pin vs. the crates-io release)
+  and the build fails. The root `Cargo.toml` therefore carries
+  `[patch.crates-io]` and `[patch."https://github.com/gfx-rs/wgpu.git"]`
+  tables pinning all five crates to the fork rev that brush's own lockfile
+  resolves at our pinned brush rev.
+
+- **burn is pinned via `Cargo.lock`, not `Cargo.toml`.** brush depends on
+  burn by `branch = "main"` — a moving target that regularly makes
+  breaking API changes. Our committed `Cargo.lock` pins burn to the rev
+  brush's lockfile used at the pinned brush rev
+  (`da67c9397048e8fcdadda4ebc7de1e16182a999c`).
+
+Consequences:
+
+- A plain `cargo update` (or deleting `Cargo.lock`) **will break the
+  build** by floating burn to the tip of `main`. If you must update, re-pin
+  afterwards: `cargo update burn --precise <rev from brush's Cargo.lock>`.
+- When bumping the pinned brush rev, refresh both pins from brush's
+  `Cargo.lock` at the new rev: the burn rev, and the wgpu-fork rev in the
+  `[patch]` tables.
+
+[brush]: https://github.com/ArthurBrussee/brush
+
 ## Building
 
 ```sh
