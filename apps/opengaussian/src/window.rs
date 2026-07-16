@@ -36,6 +36,8 @@ mod imp {
         pub stage_rows: RefCell<Vec<StageRow>>,
         /// One placeholder page per stage, named by `Stage`'s Display string.
         pub content_stack: gtk::Stack,
+        /// The shared 3D viewport (one per process — it owns the Viewer).
+        pub viewport: crate::viewport::Viewport,
         pub project: RefCell<Option<Rc<RefCell<Project>>>>,
         pub stage_selected_cbs: RefCell<Vec<super::StageCallback>>,
     }
@@ -118,9 +120,51 @@ mod imp {
                     .add_named(&page, Some(&stage.to_string()));
             }
 
+            // Vertical split: shared 3D viewport on top, stage panel below.
+            let paned = gtk::Paned::new(gtk::Orientation::Vertical);
+            paned.set_start_child(Some(&self.viewport));
+            paned.set_end_child(Some(&self.content_stack));
+            paned.set_resize_start_child(true);
+            paned.set_shrink_start_child(false);
+            paned.set_resize_end_child(false);
+            paned.set_position(400);
+
+            // Constructing the Viewport spawned the Viewer warm-up (which
+            // registers the shared burn device). If it fails, the viewport
+            // shows its no-GPU page and we lock the Train stage.
+            self.viewport.connect_gpu_available_notify(clone!(
+                #[weak]
+                obj,
+                move |viewport| {
+                    if viewport.gpu_available() {
+                        return;
+                    }
+                    let rows = obj.imp().stage_rows.borrow();
+                    if let Some(sr) = rows.get(stage_index(Stage::Train)) {
+                        sr.row.set_sensitive(false);
+                        sr.row
+                            .set_tooltip_text(Some("Training requires a Vulkan-capable GPU"));
+                    }
+                }
+            ));
+
+            let content_header = adw::HeaderBar::new();
+            #[cfg(debug_assertions)]
+            {
+                let menu = gio::Menu::new();
+                menu.append(Some("Random splats"), Some("win.debug-random-splats"));
+                let debug_button = gtk::MenuButton::builder()
+                    .icon_name("applications-science-symbolic")
+                    .tooltip_text("Debug")
+                    .menu_model(&menu)
+                    .build();
+                content_header.pack_end(&debug_button);
+                obj.install_debug_actions();
+            }
+
             let content_toolbar = adw::ToolbarView::new();
-            content_toolbar.add_top_bar(&adw::HeaderBar::new());
-            content_toolbar.set_content(Some(&self.content_stack));
+            content_toolbar.add_top_bar(&content_header);
+            content_toolbar.set_content(Some(&paned));
             let content_page = adw::NavigationPage::new(&content_toolbar, "Stage");
 
             self.split_view.set_sidebar(Some(&sidebar_page));
@@ -243,9 +287,56 @@ impl Window {
         self.imp().stage_selected_cbs.borrow_mut().push(Box::new(f));
     }
 
+    /// The shared 3D viewport shown above every stage panel.
+    #[allow(dead_code)] // consumed by the stage panels (Tasks 13-16)
+    pub fn viewport(&self) -> crate::viewport::Viewport {
+        self.imp().viewport.clone()
+    }
+
     /// Show a transient error toast over whatever view is active.
     pub fn show_error_toast(&self, message: &str) {
         self.imp().toast_overlay.add_toast(adw::Toast::new(message));
+    }
+
+    /// Debug-build-only actions: "Random splats" fills the viewport with a
+    /// random splat cloud, exercising the whole render path interactively.
+    #[cfg(debug_assertions)]
+    fn install_debug_actions(&self) {
+        let action = gio::SimpleAction::new("debug-random-splats", None);
+        action.connect_activate(clone!(
+            #[weak(rename_to = win)]
+            self,
+            move |_, _| {
+                win.debug_random_splats();
+            }
+        ));
+        self.add_action(&action);
+    }
+
+    /// Generate random splats on the viewer's burn device and display them.
+    #[cfg(debug_assertions)]
+    fn debug_random_splats(&self) {
+        use brush_render::gaussian_splats::SplatRenderMode;
+        use brush_train::{RandomSplatsConfig, create_random_splats};
+
+        let viewport = self.viewport();
+        // The burn device only exists once `Viewer::new()` has completed;
+        // splats must live on it to render (and it must never be re-inited).
+        let Some(device) = viewport.burn_device() else {
+            self.show_error_toast("Viewer is still starting up — try again in a moment");
+            return;
+        };
+        // Sample points in the frustum of a camera matching the default rig.
+        let cameras = vec![og_viewer::CameraRig::default().to_camera(16.0 / 9.0)];
+        let splats = create_random_splats(
+            &RandomSplatsConfig::new(),
+            &cameras,
+            Some(4.0),
+            &mut rand::rng(),
+            SplatRenderMode::Default,
+            &device.into(),
+        );
+        viewport.set_debug_splats(splats);
     }
 }
 

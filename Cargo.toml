@@ -37,6 +37,8 @@ serial_test = "3"
 flate2 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
+# Matches brush's rand pin so the debug splat generator shares its Rng traits.
+rand = "0.10"
 # Resolves to ArthurBrussee's fork (v29.0.99) via the [patch] tables below —
 # the same tree brush/burn/cubecl use, so wgpu handles can be shared with burn.
 wgpu = "29"

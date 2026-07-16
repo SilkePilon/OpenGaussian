@@ -6,6 +6,13 @@ license.workspace = true
 
 [dependencies]
 og-core = { path = "../../crates/og-core" }
+og-train = { path = "../../crates/og-train" }
+og-viewer = { path = "../../crates/og-viewer" }
+# Debug "Random splats" action + naming the shared burn device.
+brush-render.workspace = true
+brush-train.workspace = true
+burn-wgpu.workspace = true
+rand.workspace = true
 gtk4.workspace = true
 libadwaita.workspace = true
 tokio.workspace = true

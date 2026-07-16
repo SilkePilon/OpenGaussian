@@ -24,8 +24,14 @@ mod imp {
     impl ApplicationImpl for App {
         fn activate(&self) {
             self.parent_activate();
-            let window = crate::window::Window::new(&*self.obj());
             use adw::prelude::*;
+            // One window per process: the viewport owns the process-wide
+            // Viewer/burn device, which must not be created twice.
+            if let Some(window) = self.obj().active_window() {
+                window.present();
+                return;
+            }
+            let window = crate::window::Window::new(&*self.obj());
             window.present();
         }
     }
