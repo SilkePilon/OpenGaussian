@@ -21,6 +21,10 @@ pub struct TrainSettings {
     /// Run an eval pass every this many steps (only has an effect when the
     /// dataset has an eval split).
     pub eval_every: u32,
+    /// Hold out every nth image as the eval split (`None` = train on all
+    /// images, but then no eval ever runs and no PSNR/SSIM events are
+    /// emitted).
+    pub eval_split_every: Option<u32>,
 }
 
 impl Default for TrainSettings {
@@ -31,6 +35,7 @@ impl Default for TrainSettings {
             max_splats: 3_000_000,
             max_resolution: 1920,
             eval_every: 1000,
+            eval_split_every: Some(8),
         }
     }
 }
@@ -50,6 +55,9 @@ pub fn apply_settings(cfg: &mut TrainStreamConfig, settings: &TrainSettings, pro
     cfg.load_config.max_resolution = settings.max_resolution;
     // brush computes `iter % eval_every`; keep it nonzero.
     cfg.process_config.eval_every = settings.eval_every.max(1);
+    // brush computes `view_index % split` (panics on 0), and a split of 1
+    // would hold out *every* view, leaving nothing to train on — clamp to 2.
+    cfg.load_config.eval_split_every = settings.eval_split_every.map(|split| split.max(2) as usize);
     cfg.process_config.export_path = project_dir
         .join("checkpoints")
         .to_string_lossy()
@@ -70,6 +78,7 @@ mod tests {
         assert_eq!(s.max_splats, 3_000_000);
         assert_eq!(s.max_resolution, 1920);
         assert_eq!(s.eval_every, 1000);
+        assert_eq!(s.eval_split_every, Some(8));
     }
 
     #[test]
@@ -81,6 +90,7 @@ mod tests {
             max_splats: 654_321,
             max_resolution: 1024,
             eval_every: 250,
+            eval_split_every: Some(10),
         };
         let project = PathBuf::from("/tmp/some-project");
         apply_settings(&mut cfg, &settings, &project);
@@ -89,6 +99,7 @@ mod tests {
         assert_eq!(cfg.train_config.max_splats, 654_321);
         assert_eq!(cfg.model_config.sh_degree, 2);
         assert_eq!(cfg.load_config.max_resolution, 1024);
+        assert_eq!(cfg.load_config.eval_split_every, Some(10));
         assert_eq!(cfg.process_config.eval_every, 250);
         assert_eq!(
             cfg.process_config.export_path,
@@ -120,10 +131,43 @@ mod tests {
             cfg.process_config.export_every,
             defaults.process_config.export_every
         );
-        assert_eq!(
-            cfg.load_config.eval_split_every,
-            defaults.load_config.eval_split_every
+        assert_eq!(cfg.load_config.max_frames, defaults.load_config.max_frames);
+    }
+
+    #[test]
+    fn default_settings_produce_an_eval_split_of_eight() {
+        let mut cfg = TrainStreamConfig::default();
+        assert_eq!(cfg.load_config.eval_split_every, None);
+        apply_settings(
+            &mut cfg,
+            &TrainSettings::default(),
+            Path::new("/tmp/project"),
         );
+        assert_eq!(cfg.load_config.eval_split_every, Some(8));
+    }
+
+    #[test]
+    fn eval_split_none_stays_none() {
+        let mut cfg = TrainStreamConfig::default();
+        let settings = TrainSettings {
+            eval_split_every: None,
+            ..TrainSettings::default()
+        };
+        apply_settings(&mut cfg, &settings, Path::new("/tmp/project"));
+        assert_eq!(cfg.load_config.eval_split_every, None);
+    }
+
+    #[test]
+    fn degenerate_eval_splits_are_clamped_to_two() {
+        for split in [0, 1] {
+            let mut cfg = TrainStreamConfig::default();
+            let settings = TrainSettings {
+                eval_split_every: Some(split),
+                ..TrainSettings::default()
+            };
+            apply_settings(&mut cfg, &settings, Path::new("/tmp/project"));
+            assert_eq!(cfg.load_config.eval_split_every, Some(2));
+        }
     }
 
     #[test]
