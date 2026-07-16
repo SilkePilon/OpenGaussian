@@ -5,6 +5,8 @@
 //! `glib::spawn_future_local` draining the receiver on the GTK main context.
 
 mod app;
+mod chart_data;
+mod metrics_chart;
 mod recents;
 mod stages;
 mod viewport;

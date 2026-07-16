@@ -39,6 +39,9 @@ mod imp {
         /// The shared 3D viewport (one per process — it owns the Viewer).
         pub viewport: crate::viewport::Viewport,
         pub project: RefCell<Option<Rc<RefCell<Project>>>>,
+        /// The live (or most recently finished) training session. `Rc` so
+        /// stage panels can hold the slot without borrowing the imp struct.
+        pub train_session: Rc<RefCell<Option<og_train::TrainSession>>>,
         pub stage_selected_cbs: RefCell<Vec<super::StageCallback>>,
     }
 
@@ -99,26 +102,16 @@ mod imp {
             let poses_panel = crate::stages::poses::PosesPanel::new();
             self.content_stack
                 .add_named(&poses_panel, Some(&Stage::Poses.to_string()));
-            for stage in [Stage::Train, Stage::Export] {
-                let (icon, blurb) = match stage {
-                    Stage::Import | Stage::Poses => unreachable!("has a real panel"),
-                    Stage::Train => (
-                        "emblem-system-symbolic",
-                        "Train the Gaussian splat on the posed images.",
-                    ),
-                    Stage::Export => (
-                        "document-save-symbolic",
-                        "Export the trained splat for use elsewhere.",
-                    ),
-                };
-                let page = adw::StatusPage::builder()
-                    .title(stage.to_string())
-                    .description(blurb)
-                    .icon_name(icon)
-                    .build();
-                self.content_stack
-                    .add_named(&page, Some(&stage.to_string()));
-            }
+            let train_panel = crate::stages::train::TrainPanel::new();
+            self.content_stack
+                .add_named(&train_panel, Some(&Stage::Train.to_string()));
+            let export_page = adw::StatusPage::builder()
+                .title(Stage::Export.to_string())
+                .description("Export the trained splat for use elsewhere.")
+                .icon_name("document-save-symbolic")
+                .build();
+            self.content_stack
+                .add_named(&export_page, Some(&Stage::Export.to_string()));
 
             // Vertical split: shared 3D viewport on top, stage panel below.
             let paned = gtk::Paned::new(gtk::Orientation::Vertical);
@@ -223,6 +216,8 @@ impl Window {
             path: project.dir.clone(),
         });
         self.set_title(Some(&format!("{} — OpenGaussian", project.meta.name)));
+        // Drop any previous project's training session (aborting its driver).
+        self.imp().train_session.borrow_mut().take();
         *self.imp().project.borrow_mut() = Some(Rc::new(RefCell::new(project)));
         self.refresh_stage_statuses();
         // Drop any previous project's scene, then show this one's sparse
@@ -293,6 +288,15 @@ impl Window {
     /// The shared 3D viewport shown above every stage panel.
     pub fn viewport(&self) -> crate::viewport::Viewport {
         self.imp().viewport.clone()
+    }
+
+    /// Slot holding the live (or most recently finished) training session.
+    /// The Train panel stores each session here so it outlives the run — the
+    /// Export stage (Task 16) reads the trained splats from it after Done or
+    /// stop. Replacing the contents drops the previous session, aborting its
+    /// driver task.
+    pub fn train_session(&self) -> Rc<RefCell<Option<og_train::TrainSession>>> {
+        self.imp().train_session.clone()
     }
 
     /// Rebuild the viewport's sparse-cloud + camera-frusta overlay from the
