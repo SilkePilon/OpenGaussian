@@ -16,6 +16,13 @@ use glam::{Mat4, UVec2, Vec3};
 use crate::overlay::{FrustumLines, OverlayPipeline, PointVertex};
 
 /// CPU-side frame: tightly packed RGBA8, row-major, top row first.
+///
+/// Alpha is **premultiplied**: brush's rasterizer accumulates
+/// `rgb += color * alpha * transmittance` and [`Viewer::render_scene`]
+/// composites it over a zero background, so `rgb` is already scaled by
+/// coverage (`a = 1 - transmittance`). Overlay fragments are opaque, which
+/// is premultiplied by definition. Tag textures accordingly (e.g. GDK's
+/// `R8g8b8a8Premultiplied`).
 #[derive(Clone, Debug)]
 pub struct RgbaFrame {
     pub width: u32,

@@ -207,10 +207,13 @@ mod imp {
                 RenderEvent::Frame(frame) => {
                     self.in_flight.set(false);
                     let stride = frame.width as usize * 4;
+                    // RgbaFrame alpha is premultiplied (see its docs): brush
+                    // outputs rgb already scaled by coverage. A straight tag
+                    // would make GSK re-multiply, darkening splat edges.
                     let texture = gdk::MemoryTexture::new(
                         frame.width as i32,
                         frame.height as i32,
-                        gdk::MemoryFormat::R8g8b8a8,
+                        gdk::MemoryFormat::R8g8b8a8Premultiplied,
                         &glib::Bytes::from_owned(frame.rgba),
                         stride,
                     );
