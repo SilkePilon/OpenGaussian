@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 pub mod images;
+pub mod sharpness;
 
 /// Outcome of an import operation: how many files were imported, and which
 /// were skipped (with a human-readable reason).
