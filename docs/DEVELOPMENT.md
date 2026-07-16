@@ -118,6 +118,25 @@ order (first match wins; both binaries must resolve from the same tier):
    (covers a system package install; both tools must be on `$PATH`, though
    not necessarily in the same entry).
 
+## GPU selection
+
+Rendering and training share one wgpu device, chosen deterministically at
+startup: a dedicated (discrete) GPU always beats an integrated one, which
+beats virtual/software adapters. On hybrid laptops (Intel iGPU + NVIDIA
+dGPU) this means the dedicated card is always used — `PowerPreference`
+alone is only a hint and is not trusted. The chosen adapter is logged at
+startup, shown as a toast and as the viewport tooltip.
+
+`OPENGAUSSIAN_GPU=<substring>` overrides the ranking by case-insensitive
+adapter-name match (e.g. `OPENGAUSSIAN_GPU=intel cargo run` to force the
+iGPU for testing). An unmatched value logs a warning and falls back to the
+automatic choice.
+
+Note: GTK itself composites the UI on the desktop's default GPU (usually
+the iGPU on hybrid laptops) — seeing iGPU activity in a system monitor is
+normal and does not mean splat training runs there. COLMAP/GLOMAP pose
+estimation is CPU-only by design (portable conda-forge builds).
+
 ## Dependency pinning (brush / burn / wgpu)
 
 Splat training is built on [brush], pinned to an exact git rev in the root

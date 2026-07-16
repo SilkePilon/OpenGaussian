@@ -50,8 +50,10 @@ struct RenderRequest {
 /// Events from the render task back to the widget (main context).
 enum RenderEvent {
     /// `Viewer::new()` succeeded; carries the shared burn device so callers
-    /// (e.g. the debug splat generator) can create tensors on the viewer GPU.
-    Ready(burn_wgpu::WgpuDevice),
+    /// (e.g. the debug splat generator) can create tensors on the viewer GPU,
+    /// plus the adapter name for display (hybrid-laptop users can confirm
+    /// the dedicated GPU was picked).
+    Ready(burn_wgpu::WgpuDevice, String),
     Frame(RgbaFrame),
     /// One render failed; clears the in-flight flag so ticks keep trying.
     RenderError(String),
@@ -69,6 +71,11 @@ mod imp {
         /// Window listens for the notify to disable GPU-dependent stages.
         #[property(get)]
         pub gpu_available: Cell<bool>,
+        /// Adapter name once the viewer is up (e.g. "NVIDIA GeForce RTX
+        /// 4070 Laptop GPU"); Window shows it so hybrid-laptop users can
+        /// confirm the dedicated GPU was picked.
+        #[property(get)]
+        pub gpu_name: RefCell<Option<String>>,
         pub rig: Cell<CameraRig>,
         pub texture: RefCell<Option<gdk::MemoryTexture>>,
         req_tx: RefCell<Option<mpsc::UnboundedSender<RenderRequest>>>,
@@ -168,7 +175,10 @@ mod imp {
                         return;
                     }
                 };
-                let _ = evt_tx.send(RenderEvent::Ready(viewer.burn_device().clone()));
+                let _ = evt_tx.send(RenderEvent::Ready(
+                    viewer.burn_device().clone(),
+                    viewer.adapter_name().to_owned(),
+                ));
                 while let Some(req) = req_rx.recv().await {
                     let camera = req.rig.to_camera(req.width as f32 / req.height as f32);
                     let scene = SceneInput {
@@ -201,8 +211,11 @@ mod imp {
 
         fn on_render_event(&self, event: RenderEvent) {
             match event {
-                RenderEvent::Ready(device) => {
+                RenderEvent::Ready(device, adapter) => {
+                    tracing::info!("rendering and training on GPU: {adapter}");
                     *self.burn_device.borrow_mut() = Some(device);
+                    *self.gpu_name.borrow_mut() = Some(adapter);
+                    self.obj().notify_gpu_name();
                 }
                 RenderEvent::Frame(frame) => {
                     self.in_flight.set(false);

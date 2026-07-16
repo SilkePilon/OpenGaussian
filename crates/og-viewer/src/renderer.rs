@@ -52,22 +52,70 @@ pub struct Viewer {
     burn_device: burn_wgpu::WgpuDevice,
     overlay: OverlayPipeline,
     splat_blit: SplatBlitPipeline,
+    adapter_name: String,
+}
+
+/// Pick the adapter deterministically: an `OPENGAUSSIAN_GPU=<substring>`
+/// override (case-insensitive name match) wins outright; otherwise a
+/// dedicated (discrete) GPU always beats an integrated one, which beats
+/// virtual/software adapters. `PowerPreference::HighPerformance` alone is
+/// only a hint and has picked iGPUs on hybrid laptops.
+async fn pick_adapter(instance: &wgpu::Instance) -> anyhow::Result<wgpu::Adapter> {
+    let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+    for a in &adapters {
+        tracing::info!(info = ?a.get_info(), "gpu adapter available");
+    }
+
+    if let Ok(wanted) = std::env::var("OPENGAUSSIAN_GPU") {
+        let wanted_lc = wanted.to_lowercase();
+        if let Some(a) = adapters
+            .iter()
+            .find(|a| a.get_info().name.to_lowercase().contains(&wanted_lc))
+        {
+            return Ok(a.clone());
+        }
+        tracing::warn!(
+            "OPENGAUSSIAN_GPU={wanted:?} matched no adapter; falling back to automatic choice"
+        );
+    }
+
+    fn rank(t: wgpu::DeviceType) -> u8 {
+        match t {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Other => 3,
+            wgpu::DeviceType::Cpu => 4,
+        }
+    }
+    if let Some(a) = adapters
+        .into_iter()
+        .min_by_key(|a| rank(a.get_info().device_type))
+    {
+        return Ok(a);
+    }
+
+    // Enumeration came up empty (some drivers only answer request_adapter).
+    instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })
+        .await
+        .context("no compatible GPU adapter")
 }
 
 impl Viewer {
-    /// Create the wgpu instance/adapter/device (offscreen, high-performance
-    /// preference) and register the device with burn via
-    /// [`og_train::burn_init_device`] so the trainer and viewer share one GPU
-    /// context. Call once per process.
+    /// Create the wgpu instance/adapter/device (offscreen) and register the
+    /// device with burn via [`og_train::burn_init_device`] so the trainer and
+    /// viewer share one GPU context. Call once per process.
+    ///
+    /// Adapter choice is deterministic: a dedicated (discrete) GPU always
+    /// wins over an integrated one. `OPENGAUSSIAN_GPU=<substring>` overrides
+    /// the ranking by case-insensitive adapter-name match.
     pub async fn new() -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            })
-            .await
-            .context("no compatible GPU adapter")?;
+        let adapter = pick_adapter(&instance).await?;
         tracing::info!(info = ?adapter.get_info(), "og-viewer adapter");
 
         // Mirror brush's own device request (see brush-app): everything the
@@ -95,12 +143,14 @@ impl Viewer {
         let overlay = OverlayPipeline::new(&device, TARGET_FORMAT);
         let splat_blit = SplatBlitPipeline::new(&device, TARGET_FORMAT);
 
+        let adapter_name = adapter.get_info().name;
         Ok(Self {
             device,
             queue,
             burn_device,
             overlay,
             splat_blit,
+            adapter_name,
         })
     }
 
@@ -108,6 +158,12 @@ impl Viewer {
     /// created on it (e.g. `Splats::from_raw`) render without copies.
     pub fn burn_device(&self) -> &burn_wgpu::WgpuDevice {
         &self.burn_device
+    }
+
+    /// Human-readable name of the GPU adapter in use (e.g. shown in the UI so
+    /// hybrid-laptop users can confirm the dedicated GPU was picked).
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
     }
 
     /// Render splats alone via brush's float pipeline and read the [H, W, 4]

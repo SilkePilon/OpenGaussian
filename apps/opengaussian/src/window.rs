@@ -136,6 +136,22 @@ mod imp {
                 }
             ));
 
+            // Surface which adapter won (hybrid laptops: dedicated GPU must
+            // beat the iGPU — og-viewer ranks DiscreteGpu first) as the
+            // viewport tooltip and a one-time toast.
+            self.viewport.connect_gpu_name_notify(clone!(
+                #[weak]
+                obj,
+                move |viewport| {
+                    if let Some(name) = viewport.gpu_name() {
+                        viewport.set_tooltip_text(Some(&format!("GPU: {name}")));
+                        obj.imp()
+                            .toast_overlay
+                            .add_toast(adw::Toast::new(&format!("Using GPU: {name}")));
+                    }
+                }
+            ));
+
             let content_header = adw::HeaderBar::new();
             #[cfg(debug_assertions)]
             {
