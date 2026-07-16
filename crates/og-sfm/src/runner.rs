@@ -137,7 +137,7 @@ async fn run_phase(
     }
 
     tracing::info!(%phase, ?cmd, "spawning");
-    send(events, SfmEvent::Phase(phase)).await;
+    send(events, cancel, SfmEvent::Phase(phase)).await?;
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -151,28 +151,35 @@ async fn run_phase(
     let mut tail: VecDeque<String> = VecDeque::with_capacity(STDERR_TAIL_LINES);
 
     loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                tracing::info!(%phase, "cancelled; killing child");
-                // kill() also reaps the child, so no zombie is left behind.
-                child.kill().await.ok();
-                return Err(SfmError::Cancelled);
-            }
-            line = stdout.next_line(), if !stdout_done => match line? {
-                Some(line) => forward_line(&line, events).await,
-                None => stdout_done = true,
+        // Any Err produced by an arm falls through to the kill below, so a
+        // cancellation observed *inside* an arm (e.g. mid-send while the
+        // event channel is full) still kills the child promptly.
+        let step: Result<(), SfmError> = tokio::select! {
+            _ = cancel.cancelled() => Err(SfmError::Cancelled),
+            line = stdout.next_line(), if !stdout_done => match line {
+                Ok(Some(line)) => forward_line(&line, events, cancel).await,
+                Ok(None) => {
+                    stdout_done = true;
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
             },
-            line = stderr.next_line(), if !stderr_done => match line? {
-                Some(line) => {
+            line = stderr.next_line(), if !stderr_done => match line {
+                Ok(Some(line)) => {
                     if tail.len() == STDERR_TAIL_LINES {
                         tail.pop_front();
                     }
                     tail.push_back(line.clone());
-                    forward_line(&line, events).await;
+                    forward_line(&line, events, cancel).await
                 }
-                None => stderr_done = true,
+                Ok(None) => {
+                    stderr_done = true;
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
             },
             status = child.wait(), if stdout_done && stderr_done => {
+                // The child has already exited here; no kill needed.
                 let status = status?;
                 if !status.success() {
                     tracing::warn!(%phase, %status, "subprocess failed");
@@ -183,21 +190,46 @@ async fn run_phase(
                 }
                 return Ok(());
             }
+        };
+
+        if let Err(err) = step {
+            tracing::info!(%phase, %err, "stopping; killing child");
+            // kill() also reaps the child, so no zombie is left behind.
+            child.kill().await.ok();
+            return Err(err);
         }
     }
 }
 
 /// Forward one output line: always as `Log`, plus `Progress` if it carries
-/// a `[done/total]` counter.
-async fn forward_line(line: &str, events: &mpsc::Sender<SfmEvent>) {
+/// a `[done/total]` counter. Fails only with [`SfmError::Cancelled`].
+async fn forward_line(
+    line: &str,
+    events: &mpsc::Sender<SfmEvent>,
+    cancel: &CancellationToken,
+) -> Result<(), SfmError> {
     if let Some((done, total)) = parse_line(line) {
-        send(events, SfmEvent::Progress { done, total }).await;
+        send(events, cancel, SfmEvent::Progress { done, total }).await?;
     }
-    send(events, SfmEvent::Log(line.to_owned())).await;
+    send(events, cancel, SfmEvent::Log(line.to_owned())).await
 }
 
 /// Send an event, ignoring a dropped receiver — event delivery is
-/// best-effort and must never fail the pipeline.
-async fn send(events: &mpsc::Sender<SfmEvent>, event: SfmEvent) {
-    let _ = events.send(event).await;
+/// best-effort and must never fail the pipeline. The send is raced against
+/// cancellation so a full channel with a stalled receiver cannot delay a
+/// cancel: in that case [`SfmError::Cancelled`] is returned instead.
+async fn send(
+    events: &mpsc::Sender<SfmEvent>,
+    cancel: &CancellationToken,
+    event: SfmEvent,
+) -> Result<(), SfmError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(SfmError::Cancelled),
+        result = events.send(event) => {
+            // A dropped receiver is fine; the pipeline keeps running.
+            let _ = result;
+            Ok(())
+        }
+    }
 }

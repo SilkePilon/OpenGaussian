@@ -390,6 +390,62 @@ async fn cancel_kills_child_promptly() {
 }
 
 #[tokio::test]
+async fn cancel_wins_over_stalled_event_receiver() {
+    let env = stub_env(3, 3);
+    // Stub that emits enough lines to fill a capacity-1 channel whose
+    // receiver never drains, then hangs: the runner ends up blocked in
+    // events.send(), and cancellation must still kill the child promptly.
+    let pid_file = env.call_log.with_file_name("stub.pid");
+    write_exec(
+        &env.bins.colmap,
+        &format!(
+            "#!/bin/sh\n\
+             echo $$ > \"{pid}\"\n\
+             echo \"line one fills the channel\"\n\
+             echo \"line two blocks the sender\"\n\
+             echo \"line three for good measure\"\n\
+             exec sleep 30\n",
+            pid = pid_file.display()
+        ),
+    );
+
+    // Capacity 1, receiver alive but never draining.
+    let (tx, _stalled_rx) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    let fire = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fire.cancel();
+    });
+
+    let start = Instant::now();
+    let result = run_sfm(
+        &env.bins,
+        &env.images_dir,
+        &env.database,
+        &env.sparse_out,
+        Matcher::Sequential,
+        tx,
+        cancel,
+    )
+    .await;
+    let elapsed = start.elapsed();
+
+    assert!(matches!(result, Err(SfmError::Cancelled)), "got {result:?}");
+    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+
+    let pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "stub process {pid} still alive after cancel"
+    );
+}
+
+#[tokio::test]
 async fn too_few_registered_by_ratio() {
     // 20 input images, only 3 registered: 3 >= 3 but 3 < 20% of 20.
     let env = stub_env(20, 3);
