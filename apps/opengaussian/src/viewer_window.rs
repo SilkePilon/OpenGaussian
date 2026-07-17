@@ -39,6 +39,8 @@ pub fn present(win: &crate::window::Window) {
     // Ctrl+W closes only this pop-out (never the app); the close-request
     // handler below does the unparenting.
     let shortcuts = gtk::ShortcutController::new();
+    // Capture phase: intercept before the focused viewport's key handler.
+    shortcuts.set_propagation_phase(gtk::PropagationPhase::Capture);
     shortcuts.add_shortcut(gtk::Shortcut::new(
         gtk::ShortcutTrigger::parse_string("<Control>w"),
         gtk::ShortcutAction::parse_string("action(window.close)"),

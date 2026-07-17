@@ -394,7 +394,14 @@ mod imp {
                 obj,
                 #[upgrade_or]
                 glib::Propagation::Proceed,
-                move |_, keyval, _, _| {
+                move |_, keyval, _, state| {
+                    // Modified keys are never fly keys: window shortcuts like
+                    // Ctrl+W must pass through to their own handlers.
+                    if state
+                        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK)
+                    {
+                        return glib::Propagation::Proceed;
+                    }
                     if let Some(key) = fly_key(keyval) {
                         obj.imp().pressed_keys.borrow_mut().insert(key);
                         return glib::Propagation::Stop;
