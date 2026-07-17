@@ -388,11 +388,12 @@ impl ExportPanel {
                     );
                 });
                 win.add_toast(toast);
-                imp.last_export_path.borrow_mut().replace(path.to_path_buf());
+                imp.last_export_path
+                    .borrow_mut()
+                    .replace(path.to_path_buf());
                 // StatusPage descriptions are Pango markup: escape the path.
-                imp.done_page.set_description(Some(&glib::markup_escape_text(
-                    &path.display().to_string(),
-                )));
+                imp.done_page
+                    .set_description(Some(&glib::markup_escape_text(&path.display().to_string())));
             }
             Err(e) => {
                 tracing::error!("export failed: {e:#}");
