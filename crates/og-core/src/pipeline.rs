@@ -91,6 +91,16 @@ impl Pipeline {
         }
     }
 
+    /// The first stage that is not `Done` — where the wizard should resume.
+    /// Export never derives `Done`, so it is the fallback when everything
+    /// upstream is finished.
+    pub fn first_pending(&self) -> Stage {
+        Stage::all()
+            .into_iter()
+            .find(|s| !matches!(self.status(*s), StageStatus::Done))
+            .unwrap_or(Stage::Export)
+    }
+
     fn is_done(&self, s: Stage) -> bool {
         matches!(self.status(s), StageStatus::Done)
     }
@@ -146,5 +156,32 @@ mod tests {
         pl.set_failed(Stage::Poses, "boom".into());
         assert_eq!(pl.status(Stage::Poses), StageStatus::Failed("boom".into()));
         assert_eq!(pl.status(Stage::Train), StageStatus::Blocked);
+    }
+
+    #[test]
+    fn first_pending_walks_the_stages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = Project::create(tmp.path(), "x").unwrap();
+        assert_eq!(Pipeline::from_project(&p).first_pending(), Stage::Import);
+
+        p.meta.import.image_count = 10;
+        assert_eq!(Pipeline::from_project(&p).first_pending(), Stage::Poses);
+
+        p.meta.sfm.done = true;
+        assert_eq!(Pipeline::from_project(&p).first_pending(), Stage::Train);
+
+        p.meta.train.last_checkpoint = Some("checkpoint_100.ply".into());
+        assert_eq!(Pipeline::from_project(&p).first_pending(), Stage::Export);
+    }
+
+    #[test]
+    fn first_pending_ignores_transient_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = Project::create(tmp.path(), "x").unwrap();
+        p.meta.import.image_count = 10;
+        let mut pl = Pipeline::from_project(&p);
+        pl.set_running(Stage::Poses);
+        // A running (not Done) stage is still the pending one.
+        assert_eq!(pl.first_pending(), Stage::Poses);
     }
 }
