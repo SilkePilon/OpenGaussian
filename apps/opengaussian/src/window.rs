@@ -1,5 +1,6 @@
-//! Main window: welcome view that swaps to an `adw::NavigationSplitView`
-//! pipeline view with a stage sidebar once a project is set.
+//! Main window: welcome view that swaps to an `adw::NavigationView` wizard
+//! (one page per pipeline stage) once a project is set. The shared 3D
+//! viewport lives in a pop-out viewer window, not in the main window.
 
 use gtk::{gio, glib};
 use gtk4 as gtk;
@@ -13,36 +14,27 @@ use og_core::project::Project;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-type StageCallback = Box<dyn Fn(Stage)>;
-
-/// Widgets making up one sidebar stage row.
-pub struct StageRow {
-    pub row: gtk::ListBoxRow,
-    /// Two named children: "icon" (the [`gtk::Image`]) and "spinner".
-    pub icon_stack: gtk::Stack,
-    pub icon: gtk::Image,
-}
-
 mod imp {
     use super::*;
 
     #[derive(Default)]
     pub struct Window {
         pub toast_overlay: adw::ToastOverlay,
-        /// Two named children: "welcome" and "pipeline".
+        /// Two named children: "welcome" and "wizard".
         pub main_stack: gtk::Stack,
-        pub split_view: adw::NavigationSplitView,
-        pub stage_list: gtk::ListBox,
-        pub stage_rows: RefCell<Vec<StageRow>>,
-        /// One placeholder page per stage, named by `Stage`'s Display string.
-        pub content_stack: gtk::Stack,
+        pub nav_view: adw::NavigationView,
+        /// One page per stage, in `Stage::all()` order.
+        pub stage_pages: RefCell<Vec<adw::NavigationPage>>,
+        /// "Continue to …" button per stage page; `None` for the last stage.
+        pub next_btns: RefCell<Vec<Option<gtk::Button>>>,
         /// The shared 3D viewport (one per process — it owns the Viewer).
+        /// Constructed eagerly (warm-up registers the burn device) but only
+        /// parented while the pop-out viewer window is open (Task 3).
         pub viewport: crate::viewport::Viewport,
         pub project: RefCell<Option<Rc<RefCell<Project>>>>,
         /// The live (or most recently finished) training session. `Rc` so
         /// stage panels can hold the slot without borrowing the imp struct.
         pub train_session: Rc<RefCell<Option<og_train::TrainSession>>>,
-        pub stage_selected_cbs: RefCell<Vec<super::StageCallback>>,
     }
 
     #[glib::object_subclass]
@@ -57,84 +49,63 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
             obj.set_title(Some("OpenGaussian"));
-            obj.set_default_size(1100, 720);
+            obj.set_default_size(640, 740);
 
-            // --- Sidebar: one row per pipeline stage ---
-            self.stage_list.add_css_class("navigation-sidebar");
-            let mut rows = Vec::new();
-            for stage in Stage::all() {
-                let icon = gtk::Image::from_icon_name("changes-prevent-symbolic");
-                let spinner = adw::Spinner::new();
-                let icon_stack = gtk::Stack::new();
-                icon_stack.add_named(&icon, Some("icon"));
-                icon_stack.add_named(&spinner, Some("spinner"));
-                icon_stack.set_visible_child_name("icon");
+            // --- One wizard page per pipeline stage ---
+            let panels: [gtk::Widget; 4] = [
+                crate::stages::import::ImportPanel::new().upcast(),
+                crate::stages::poses::PosesPanel::new().upcast(),
+                crate::stages::train::TrainPanel::new().upcast(),
+                crate::stages::export::ExportPanel::new().upcast(),
+            ];
+            let stages = Stage::all();
+            let mut pages = Vec::new();
+            let mut next_btns = Vec::new();
+            for (i, (stage, panel)) in stages.iter().zip(&panels).enumerate() {
+                let header = adw::HeaderBar::new();
+                header.set_title_widget(Some(&adw::WindowTitle::new(
+                    &stage.to_string(),
+                    &format!("Step {} of {}", i + 1, stages.len()),
+                )));
+                #[cfg(debug_assertions)]
+                header.pack_end(&obj.debug_menu_button());
 
-                let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-                hbox.set_margin_top(10);
-                hbox.set_margin_bottom(10);
-                hbox.set_margin_start(6);
-                hbox.set_margin_end(6);
-                hbox.append(&icon_stack);
-                hbox.append(&gtk::Label::new(Some(&stage.to_string())));
+                let toolbar = adw::ToolbarView::new();
+                toolbar.add_top_bar(&header);
+                toolbar.set_content(Some(panel));
 
-                let row = gtk::ListBoxRow::new();
-                row.set_child(Some(&hbox));
-                self.stage_list.append(&row);
-                rows.push(StageRow {
-                    row,
-                    icon_stack,
-                    icon,
+                let next_btn = stages.get(i + 1).map(|next_stage| {
+                    let btn = gtk::Button::with_label(&format!("Continue to {next_stage}"));
+                    btn.add_css_class("suggested-action");
+                    btn.add_css_class("pill");
+                    btn.set_halign(gtk::Align::Center);
+                    btn.set_margin_top(12);
+                    btn.set_margin_bottom(12);
+                    btn.set_sensitive(false);
+                    let next_stage = *next_stage;
+                    btn.connect_clicked(clone!(
+                        #[weak]
+                        obj,
+                        move |_| {
+                            let pages = obj.imp().stage_pages.borrow();
+                            obj.imp().nav_view.push(&pages[stage_index(next_stage)]);
+                        }
+                    ));
+                    toolbar.add_bottom_bar(&btn);
+                    btn
                 });
+                next_btns.push(next_btn);
+
+                let page = adw::NavigationPage::builder()
+                    .title(stage.to_string())
+                    .tag(stage.to_string())
+                    .child(&toolbar)
+                    .build();
+                pages.push(page);
             }
-            *self.stage_rows.borrow_mut() = rows;
-
-            let sidebar_toolbar = adw::ToolbarView::new();
-            sidebar_toolbar.add_top_bar(&adw::HeaderBar::new());
-            sidebar_toolbar.set_content(Some(&self.stage_list));
-            let sidebar_page = adw::NavigationPage::new(&sidebar_toolbar, "Pipeline");
-
-            // --- Content: one real panel per pipeline stage ---
-            let import_panel = crate::stages::import::ImportPanel::new();
-            self.content_stack
-                .add_named(&import_panel, Some(&Stage::Import.to_string()));
-            let poses_panel = crate::stages::poses::PosesPanel::new();
-            self.content_stack
-                .add_named(&poses_panel, Some(&Stage::Poses.to_string()));
-            let train_panel = crate::stages::train::TrainPanel::new();
-            self.content_stack
-                .add_named(&train_panel, Some(&Stage::Train.to_string()));
-            let export_panel = crate::stages::export::ExportPanel::new();
-            self.content_stack
-                .add_named(&export_panel, Some(&Stage::Export.to_string()));
-
-            // Vertical split: shared 3D viewport on top, stage panel below.
-            let paned = gtk::Paned::new(gtk::Orientation::Vertical);
-            paned.set_start_child(Some(&self.viewport));
-            paned.set_end_child(Some(&self.content_stack));
-            paned.set_resize_start_child(true);
-            paned.set_shrink_start_child(false);
-            paned.set_resize_end_child(false);
-            paned.set_position(400);
-
-            // Constructing the Viewport spawned the Viewer warm-up (which
-            // registers the shared burn device). If it fails, the viewport
-            // shows its no-GPU page and we lock the Train stage.
-            self.viewport.connect_gpu_available_notify(clone!(
-                #[weak]
-                obj,
-                move |viewport| {
-                    if viewport.gpu_available() {
-                        return;
-                    }
-                    let rows = obj.imp().stage_rows.borrow();
-                    if let Some(sr) = rows.get(stage_index(Stage::Train)) {
-                        sr.row.set_sensitive(false);
-                        sr.row
-                            .set_tooltip_text(Some("Training requires a Vulkan-capable GPU"));
-                    }
-                }
-            ));
+            self.nav_view.add(&pages[0]); // Import is the root page.
+            *self.stage_pages.borrow_mut() = pages;
+            *self.next_btns.borrow_mut() = next_btns;
 
             // Surface which adapter won (hybrid laptops: dedicated GPU must
             // beat the iGPU — og-viewer ranks DiscreteGpu first) as the
@@ -152,53 +123,17 @@ mod imp {
                 }
             ));
 
-            let content_header = adw::HeaderBar::new();
-            #[cfg(debug_assertions)]
-            {
-                let menu = gio::Menu::new();
-                menu.append(Some("Random splats"), Some("win.debug-random-splats"));
-                menu.append(Some("Open PLY in viewport"), Some("win.debug-open-ply"));
-                let debug_button = gtk::MenuButton::builder()
-                    .icon_name("applications-science-symbolic")
-                    .tooltip_text("Debug")
-                    .menu_model(&menu)
-                    .build();
-                content_header.pack_end(&debug_button);
-                obj.install_debug_actions();
-            }
-
-            let content_toolbar = adw::ToolbarView::new();
-            content_toolbar.add_top_bar(&content_header);
-            content_toolbar.set_content(Some(&paned));
-            let content_page = adw::NavigationPage::new(&content_toolbar, "Stage");
-
-            self.split_view.set_sidebar(Some(&sidebar_page));
-            self.split_view.set_content(Some(&content_page));
-
-            self.stage_list.connect_row_selected(clone!(
-                #[weak]
-                obj,
-                move |_, row| {
-                    let Some(row) = row else { return };
-                    let stage = Stage::all()[row.index() as usize];
-                    let imp = obj.imp();
-                    imp.content_stack.set_visible_child_name(&stage.to_string());
-                    content_page.set_title(&stage.to_string());
-                    for cb in imp.stage_selected_cbs.borrow().iter() {
-                        cb(stage);
-                    }
-                }
-            ));
-
-            // --- Welcome / pipeline stack behind a toast overlay ---
+            // --- Welcome / wizard stack behind a toast overlay ---
             let welcome = crate::welcome::Welcome::new();
             self.main_stack.add_named(&welcome, Some("welcome"));
-            self.main_stack
-                .add_named(&self.split_view, Some("pipeline"));
+            self.main_stack.add_named(&self.nav_view, Some("wizard"));
             self.main_stack.set_visible_child_name("welcome");
 
             self.toast_overlay.set_child(Some(&self.main_stack));
             obj.set_content(Some(&self.toast_overlay));
+
+            #[cfg(debug_assertions)]
+            obj.install_debug_actions();
         }
     }
 
@@ -220,8 +155,9 @@ impl Window {
         glib::Object::builder().property("application", app).build()
     }
 
-    /// Swap the welcome view for the pipeline view, remember the project as a
-    /// recent, and refresh the sidebar stage statuses.
+    /// Swap the welcome view for the wizard, remember the project as a
+    /// recent, and resume at the first unfinished stage (the back stack is
+    /// built to match pipeline order, so Back walks earlier stages).
     pub fn set_project(&self, project: Project) {
         crate::recents::add(crate::recents::RecentEntry {
             name: project.meta.name.clone(),
@@ -230,15 +166,22 @@ impl Window {
         self.set_title(Some(&format!("{} — OpenGaussian", project.meta.name)));
         // Drop any previous project's training session (aborting its driver).
         self.imp().train_session.borrow_mut().take();
+        let resume_at = Pipeline::from_project(&project).first_pending();
         *self.imp().project.borrow_mut() = Some(Rc::new(RefCell::new(project)));
         self.refresh_stage_statuses();
-        // Drop any previous project's scene, then show this one's sparse
-        // model right away if pose recovery already ran.
+        // Drop any previous project's scene; the pop-out (if open) reloads
+        // the sparse overlay lazily.
         self.viewport().clear();
         self.refresh_scene_overlay();
-        self.imp().main_stack.set_visible_child_name("pipeline");
-        let list = &self.imp().stage_list;
-        list.select_row(list.row_at_index(0).as_ref());
+        self.imp().main_stack.set_visible_child_name("wizard");
+        self.push_through(resume_at);
+    }
+
+    /// Reset the navigation stack to Import..=`stage`, without animation.
+    fn push_through(&self, stage: Stage) {
+        let pages = self.imp().stage_pages.borrow();
+        let stack: Vec<adw::NavigationPage> = pages[..=stage_index(stage)].to_vec();
+        self.imp().nav_view.replace(&stack);
     }
 
     /// The current project, if one is loaded. Shared handle: stage panels
@@ -247,7 +190,7 @@ impl Window {
         self.imp().project.borrow().clone()
     }
 
-    /// Re-derive every sidebar status icon from the project state.
+    /// Re-derive every stage's wizard-page status from the project state.
     pub fn refresh_stage_statuses(&self) {
         let Some(project) = self.imp().project.borrow().clone() else {
             return;
@@ -258,46 +201,24 @@ impl Window {
         }
     }
 
-    /// Set one sidebar row's status icon directly — used for transient
-    /// `Running`/`Failed` states that are not derived from saved project state.
+    /// Reflect one stage's status on its wizard page: the "Continue to …"
+    /// button is only sensitive once the stage is Done.
     pub fn set_stage_status(&self, stage: Stage, status: &StageStatus) {
-        let rows = self.imp().stage_rows.borrow();
-        let Some(sr) = rows
-            .iter()
-            .find(|sr| sr.row.index() as usize == stage_index(stage))
-        else {
-            return;
+        let btns = self.imp().next_btns.borrow();
+        let Some(Some(btn)) = btns.get(stage_index(stage)) else {
+            return; // Last stage has no Next button.
         };
-        if matches!(status, StageStatus::Running) {
-            sr.icon_stack.set_visible_child_name("spinner");
-            sr.row.set_tooltip_text(None);
-            return;
-        }
-        let (icon, css, tooltip) = match status {
-            StageStatus::Blocked => (
-                "changes-prevent-symbolic",
-                "dim-label",
-                Some("Blocked — complete the previous stage first"),
-            ),
-            StageStatus::Ready => ("media-record-symbolic", "accent", None),
-            StageStatus::Done => ("object-select-symbolic", "success", None),
-            StageStatus::Failed(msg) => ("dialog-warning-symbolic", "error", Some(msg.as_str())),
-            StageStatus::Running => unreachable!(),
-        };
-        sr.icon.set_icon_name(Some(icon));
-        sr.icon.set_css_classes(&[css]);
-        sr.icon_stack.set_visible_child_name("icon");
-        sr.row.set_tooltip_text(tooltip);
+        let done = matches!(status, StageStatus::Done);
+        btn.set_sensitive(done);
+        btn.set_tooltip_text(match status {
+            StageStatus::Done => None,
+            StageStatus::Running => Some("Waiting for this step to finish"),
+            _ => Some("Complete this step first"),
+        });
     }
 
-    /// Register a callback fired whenever the user selects a stage row.
-    /// Stage panels (Tasks 13-16) use this to swap in their content.
-    #[allow(dead_code)] // consumed by the stage panels (Tasks 13-16)
-    pub fn connect_stage_selected<F: Fn(Stage) + 'static>(&self, f: F) {
-        self.imp().stage_selected_cbs.borrow_mut().push(Box::new(f));
-    }
-
-    /// The shared 3D viewport shown above every stage panel.
+    /// The shared 3D viewport (one per process — it owns the Viewer). Shown
+    /// in the pop-out viewer window, not the main window.
     pub fn viewport(&self) -> crate::viewport::Viewport {
         self.imp().viewport.clone()
     }
@@ -367,6 +288,20 @@ impl Window {
     /// Show a transient error toast over whatever view is active.
     pub fn show_error_toast(&self, message: &str) {
         self.show_toast(message);
+    }
+
+    /// A fresh debug menu button (one per page header — a widget can only
+    /// have one parent). All buttons share the same window actions.
+    #[cfg(debug_assertions)]
+    fn debug_menu_button(&self) -> gtk::MenuButton {
+        let menu = gio::Menu::new();
+        menu.append(Some("Random splats"), Some("win.debug-random-splats"));
+        menu.append(Some("Open PLY in viewport"), Some("win.debug-open-ply"));
+        gtk::MenuButton::builder()
+            .icon_name("applications-science-symbolic")
+            .tooltip_text("Debug")
+            .menu_model(&menu)
+            .build()
     }
 
     /// Debug-build-only actions: "Random splats" fills the viewport with a
