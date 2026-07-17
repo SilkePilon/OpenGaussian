@@ -31,6 +31,8 @@ mod imp {
         /// Constructed eagerly (warm-up registers the burn device) but only
         /// parented while the pop-out viewer window is open (Task 3).
         pub viewport: crate::viewport::Viewport,
+        /// Singleton pop-out viewer window while open (see viewer_window.rs).
+        pub viewer_window: RefCell<Option<adw::Window>>,
         pub project: RefCell<Option<Rc<RefCell<Project>>>>,
         /// The live (or most recently finished) training session. `Rc` so
         /// stage panels can hold the slot without borrowing the imp struct.
@@ -134,6 +136,14 @@ mod imp {
 
             #[cfg(debug_assertions)]
             obj.install_debug_actions();
+
+            let action = gio::SimpleAction::new("open-3d-view", None);
+            action.connect_activate(clone!(
+                #[weak]
+                obj,
+                move |_, _| crate::viewer_window::present(&obj)
+            ));
+            obj.add_action(&action);
         }
     }
 
@@ -223,6 +233,17 @@ impl Window {
         self.imp().viewport.clone()
     }
 
+    /// Slot holding the pop-out viewer window while it is open. `Rc`-free:
+    /// the slot lives on the window imp; viewer_window.rs manages it.
+    pub fn viewer_window_slot(&self) -> &RefCell<Option<adw::Window>> {
+        &self.imp().viewer_window
+    }
+
+    /// Whether the pop-out 3D view is currently open.
+    pub fn viewer_window_open(&self) -> bool {
+        self.imp().viewer_window.borrow().is_some()
+    }
+
     /// Slot holding the live (or most recently finished) training session.
     /// The Train panel stores each session here so it outlives the run — the
     /// Export stage (Task 16) reads the trained splats from it after Done or
@@ -233,13 +254,20 @@ impl Window {
     }
 
     /// Rebuild the viewport's sparse-cloud + camera-frusta overlay from the
-    /// project's saved SfM output, clearing it first. `og_viewer::load_sparse`
+    /// project's saved SfM output, clearing it first. Lazy: the load is
+    /// skipped entirely while the pop-out viewer window is closed —
+    /// `viewer_window::present` re-calls this on open. `og_viewer::load_sparse`
     /// reads and parses model files, so it runs on the blocking pool; the
     /// geometry is applied back on the main context, guarded against the
     /// project having changed while the load was in flight.
     pub fn refresh_scene_overlay(&self) {
         let viewport = self.viewport();
         viewport.set_scene_overlay(Vec::new(), Vec::new());
+        // Lazy: parsing the sparse model is pointless while the pop-out is
+        // closed; viewer_window::present re-calls this on open.
+        if !self.viewer_window_open() {
+            return;
+        }
         let Some(project) = self.project() else {
             return;
         };

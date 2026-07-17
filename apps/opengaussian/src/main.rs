@@ -9,6 +9,7 @@ mod chart_data;
 mod metrics_chart;
 mod recents;
 mod stages;
+mod viewer_window;
 mod viewport;
 mod welcome;
 mod window;

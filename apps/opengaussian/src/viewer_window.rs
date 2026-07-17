@@ -1,0 +1,59 @@
+//! Singleton pop-out "3D View" window.
+//!
+//! Holds the process's single [`crate::viewport::Viewport`] while open.
+//! The viewport widget is owned by the main [`crate::window::Window`] and
+//! only *parented* here; closing the window unparents it again, which stops
+//! its frame-clock ticks — so a closed viewer window costs zero rendering,
+//! readback, and texture-upload work (training gets the whole GPU).
+
+use gtk::glib;
+use gtk4 as gtk;
+use libadwaita as adw;
+
+use adw::prelude::*;
+use glib::clone;
+
+/// Present the singleton viewer window, creating it on first use. Also
+/// (re)loads the sparse overlay, which is skipped while no window exists.
+pub fn present(win: &crate::window::Window) {
+    if let Some(existing) = win.viewer_window_slot().borrow().as_ref() {
+        existing.present();
+        return;
+    }
+
+    let title = match win.project() {
+        Some(p) => format!("3D View — {}", p.borrow().meta.name),
+        None => "3D View".to_string(),
+    };
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(&win.viewport()));
+
+    let window = adw::Window::builder()
+        .title(&title)
+        .default_width(960)
+        .default_height(640)
+        .content(&toolbar)
+        .build();
+
+    // Closing unparents the viewport (stopping render ticks) and clears the
+    // singleton slot; the viewport object and its Viewer task live on.
+    window.connect_close_request(clone!(
+        #[weak]
+        win,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |window| {
+            if let Some(toolbar) = window.content().and_downcast::<adw::ToolbarView>() {
+                toolbar.set_content(gtk::Widget::NONE);
+            }
+            win.viewer_window_slot().borrow_mut().take();
+            glib::Propagation::Proceed
+        }
+    ));
+
+    *win.viewer_window_slot().borrow_mut() = Some(window.clone());
+    window.present();
+    // Overlay loading is lazy: it only runs while a viewer window exists.
+    win.refresh_scene_overlay();
+}
