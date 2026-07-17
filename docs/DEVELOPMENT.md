@@ -136,15 +136,26 @@ Note: GTK itself composites the UI on the desktop's default GPU (usually
 the iGPU on hybrid laptops) — seeing iGPU activity in a system monitor is
 normal and does not mean splat training runs there.
 
-COLMAP's SIFT feature extraction and matching use SiftGPU via OpenGL even
-in the CUDA-free builds we bundle, and OpenGL defaults to the integrated
-GPU on hybrid laptops. This stage lasts seconds-to-minutes and is
-otherwise CPU-dominated, so that default is left alone: forcing PRIME
-offload crashed SiftGPU's GL context creation on a tested
-Wayland + NVIDIA-proprietary setup. `OPENGAUSSIAN_SFM_GPU_OFFLOAD=1`
-opts in to setting `__NV_PRIME_RENDER_OFFLOAD`/`__GLX_VENDOR_LIBRARY_NAME`
-/`DRI_PRIME` on the COLMAP subprocesses if your driver stack handles it.
-GLOMAP mapping is pure CPU.
+COLMAP's SIFT feature extraction and matching (the pose-estimation
+stage) run on the discrete GPU by default, with a per-vendor mechanism:
+
+- **NVIDIA proprietary**: `scripts/fetch-sfm.sh` detects the driver and
+  installs the CUDA build of COLMAP, whose SIFT path runs as pure CUDA
+  compute — no OpenGL, so it cannot land on the iGPU and also works
+  headless. (GL-based PRIME offload is *not* attempted here: forcing
+  `__GLX_VENDOR_LIBRARY_NAME=nvidia` onto the conda-forge COLMAP's
+  bundled libglvnd yields a legacy indirect GL context without
+  shaders/FBOs and SiftGPU aborts — reproduced on Wayland + NVIDIA.)
+- **Mesa-driven discrete GPUs** (AMD `amdgpu`/`radeon`, NVIDIA `nouveau`,
+  Intel discrete `i915`/`xe`): the cpu/OpenGL COLMAP build is used and
+  `crates/og-sfm/src/gpu.rs` routes the subprocess onto the discrete card
+  with `DRI_PRIME=pci-<slot>` (detected from `/sys/class/drm`, same tag
+  format switcheroo-control uses). Works on X11 and Wayland.
+
+`OPENGAUSSIAN_SFM_GPU_OFFLOAD=0` opts out of the environment routing;
+already-set variables (`DRI_PRIME`, `__NV_PRIME_RENDER_OFFLOAD`, …) are
+never overridden. `OPENGAUSSIAN_SFM_VARIANT=cpu|gpu` forces the COLMAP
+variant at fetch time. GLOMAP mapping is pure CPU either way.
 
 ## Dependency pinning (brush / burn / wgpu)
 

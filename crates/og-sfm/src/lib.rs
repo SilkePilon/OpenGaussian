@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 pub mod discover;
+pub mod gpu;
 pub mod progress;
 pub mod runner;
 

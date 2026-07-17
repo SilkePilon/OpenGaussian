@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
-# Fetches COLMAP + GLOMAP (CUDA-free builds) from conda-forge into vendor/sfm
-# using micromamba. Idempotent: safe to re-run (re-solves/re-links in place).
+# Fetches COLMAP + GLOMAP from conda-forge into vendor/sfm using micromamba.
+# Idempotent: safe to re-run (re-solves/re-links in place).
+#
+# The COLMAP variant is picked to match the machine's GPU:
+#   - NVIDIA proprietary driver present -> CUDA build ("gpu_*"). Its SIFT
+#     extraction/matching runs as pure CUDA compute on the discrete GPU —
+#     no OpenGL involved, so it works headless and never lands on the
+#     integrated GPU of a hybrid laptop.
+#   - otherwise -> CPU/OpenGL build ("cpu_*"). On hybrid machines with a
+#     Mesa-driven discrete GPU (AMD/Intel/nouveau) the app routes SiftGPU
+#     onto it via DRI_PRIME (see crates/og-sfm/src/gpu.rs).
+# Override with OPENGAUSSIAN_SFM_VARIANT=cpu|gpu|auto (default: auto).
+# A failed gpu solve (e.g. driver too old for the CUDA build) falls back
+# to the cpu variant automatically.
 #
 # Result: vendor/sfm/bin/colmap and vendor/sfm/bin/glomap, runnable directly.
 # `vendor/` is gitignored; only this script (and docs referencing it) are
@@ -43,15 +55,36 @@ if [ ! -x "$MAMBA" ]; then
   chmod +x "$MAMBA"
 fi
 
-echo "==> Solving/installing colmap + glomap from conda-forge (CPU builds)..."
-# Pin the build string to the "cpu_*" variant explicitly. conda-forge also
-# ships CUDA builds of colmap/glomap (much larger, and requiring a matching
-# CUDA runtime); micromamba's solver prefers those automatically whenever an
-# NVIDIA driver is detected on the host. OpenGaussian only needs a portable,
-# CUDA-free SfM toolchain here (splat training's GPU path is separate), so we
-# pin explicitly rather than relying on solver defaults.
-"$MAMBA" create -y -r "$MAMBA_ROOT" -p "$ENV_PREFIX" -c conda-forge \
-  'colmap=*=cpu*' 'glomap=*=cpu*'
+# Pick the COLMAP variant. /proc/driver/nvidia/version exists iff the
+# NVIDIA proprietary kernel driver is loaded (nouveau machines fall through
+# to the Mesa/DRI_PRIME path, which the cpu build's OpenGL SiftGPU uses).
+VARIANT="${OPENGAUSSIAN_SFM_VARIANT:-auto}"
+if [ "$VARIANT" = "auto" ]; then
+  if [ -e /proc/driver/nvidia/version ]; then
+    VARIANT=gpu
+  else
+    VARIANT=cpu
+  fi
+fi
+
+install_env() {
+  # GLOMAP stays on the cpu build in both cases: its mapper is
+  # Ceres/CPU-bound and the cuda builds only accelerate bundle adjustment.
+  "$MAMBA" create -y -r "$MAMBA_ROOT" -p "$ENV_PREFIX" -c conda-forge \
+    "colmap=*=${1}*" 'glomap=*=cpu*'
+}
+
+echo "==> Solving/installing colmap (${VARIANT} build) + glomap from conda-forge..."
+if ! install_env "$VARIANT"; then
+  if [ "$VARIANT" = "gpu" ]; then
+    echo "==> gpu build solve failed (driver too old for the CUDA build?);" \
+      "falling back to cpu build..." >&2
+    VARIANT=cpu
+    install_env cpu
+  else
+    exit 1
+  fi
+fi
 
 mkdir -p "$BIN_DIR"
 ln -sf "$ENV_PREFIX/bin/colmap" "$BIN_DIR/colmap"
