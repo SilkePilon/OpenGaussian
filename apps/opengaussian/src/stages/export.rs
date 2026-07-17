@@ -1,6 +1,7 @@
 //! Export stage panel: save the trained splats as PLY (universal) or SPZ
-//! (compact), with a destination picker and a success toast that can open
-//! the containing folder.
+//! (compact), with a destination picker, a success toast that can open the
+//! containing folder, and a transient success page that closes out the
+//! wizard ("Open Folder" / "Export Again").
 //!
 //! Two export sources exist. With a live [`og_train::TrainSession`] on the
 //! window (training just ran), the latest splat snapshot is read from the
@@ -21,7 +22,7 @@ use adw::subclass::prelude::*;
 use glib::clone;
 use og_io::spz::write_spz;
 use og_train::SplatView;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -51,8 +52,13 @@ mod imp {
 
     #[derive(Default)]
     pub struct ExportPanel {
-        /// Named children: "locked" (train first) and "ready".
+        /// Named children: "locked" (train first), "ready", and "done"
+        /// (transient success page after an export).
         pub state_stack: gtk::Stack,
+        /// Success page shown after an export; description carries the path.
+        pub done_page: adw::StatusPage,
+        /// Destination of the last successful export, for "Open Folder".
+        pub last_export_path: RefCell<Option<PathBuf>>,
         pub format_row: adw::ComboRow,
         /// Where the splats will come from (live session / checkpoint file).
         pub source_row: adw::ActionRow,
@@ -119,8 +125,24 @@ mod imp {
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .build();
 
+            // --- "done": transient success page after an export ---
+            self.done_page.set_icon_name(Some("object-select-symbolic"));
+            self.done_page.set_title("Export Complete");
+            let open_btn = gtk::Button::with_label("Open Folder");
+            open_btn.add_css_class("suggested-action");
+            open_btn.add_css_class("pill");
+            open_btn.set_halign(gtk::Align::Center);
+            let again_btn = gtk::Button::with_label("Export Again");
+            again_btn.add_css_class("pill");
+            again_btn.set_halign(gtk::Align::Center);
+            let done_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+            done_box.append(&open_btn);
+            done_box.append(&again_btn);
+            self.done_page.set_child(Some(&done_box));
+
             self.state_stack.add_named(&locked_page, Some("locked"));
             self.state_stack.add_named(&ready_scrolled, Some("ready"));
+            self.state_stack.add_named(&self.done_page, Some("done"));
             self.state_stack.set_vexpand(true);
 
             let vbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -136,6 +158,34 @@ mod imp {
                 #[weak]
                 obj,
                 move |_| obj.export_flow()
+            ));
+
+            // Back to the ready state (re-derived, like showing the panel).
+            again_btn.connect_clicked(clone!(
+                #[weak]
+                obj,
+                move |_| obj.refresh_state()
+            ));
+
+            // Same mechanism as the success toast's "Open Folder" action.
+            open_btn.connect_clicked(clone!(
+                #[weak(rename_to = panel)]
+                obj,
+                move |_| {
+                    let Some(path) = panel.imp().last_export_path.borrow().clone() else {
+                        return;
+                    };
+                    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&path)));
+                    launcher.open_containing_folder(
+                        panel.window().as_ref(),
+                        None::<&gio::Cancellable>,
+                        |res| {
+                            if let Err(e) = res {
+                                tracing::warn!("open containing folder failed: {e}");
+                            }
+                        },
+                    );
+                }
             ));
 
             // Refresh whenever the panel becomes visible (stage selected /
@@ -312,6 +362,7 @@ impl ExportPanel {
         imp.btn_label.set_text("Export…");
         let Some(win) = self.window() else { return };
 
+        let success = result.is_ok();
         match result {
             Ok(()) => {
                 let name = path
@@ -337,13 +388,25 @@ impl ExportPanel {
                     );
                 });
                 win.add_toast(toast);
+                imp.last_export_path.borrow_mut().replace(path.to_path_buf());
+                // StatusPage descriptions are Pango markup: escape the path.
+                imp.done_page.set_description(Some(&glib::markup_escape_text(
+                    &path.display().to_string(),
+                )));
             }
             Err(e) => {
                 tracing::error!("export failed: {e:#}");
                 win.show_error_toast(&format!("Export failed: {e:#}"));
             }
         }
+        // Re-derive the ready/locked UI (rows, combo) for a later "Export
+        // Again", then land on the transient success page. Navigating away
+        // and back re-runs refresh_state on map, resetting to ready/locked —
+        // the success screen is deliberately not persisted.
         self.refresh_state();
+        if success {
+            imp.state_stack.set_visible_child_name("done");
+        }
     }
 }
 
