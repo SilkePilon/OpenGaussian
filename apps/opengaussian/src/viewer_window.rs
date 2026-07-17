@@ -36,6 +36,15 @@ pub fn present(win: &crate::window::Window) {
         .content(&toolbar)
         .build();
 
+    // Ctrl+W closes only this pop-out (never the app); the close-request
+    // handler below does the unparenting.
+    let shortcuts = gtk::ShortcutController::new();
+    shortcuts.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Control>w"),
+        gtk::ShortcutAction::parse_string("action(window.close)"),
+    ));
+    window.add_controller(shortcuts);
+
     // Closing unparents the viewport (stopping render ticks) and clears the
     // singleton slot; the viewport object and its Viewer task live on.
     window.connect_close_request(clone!(
