@@ -700,6 +700,15 @@ impl Viewport {
         imp.needs_render.set(true);
     }
 
+    /// Stop rendering splats without touching points/frusta. Used after a GPU
+    /// out-of-memory failure, when further splat draws on the poisoned device
+    /// would panic.
+    pub fn clear_splat_view(&self) {
+        let imp = self.imp();
+        imp.splat_view.borrow_mut().take();
+        imp.needs_render.set(true);
+    }
+
     #[cfg(debug_assertions)]
     pub fn set_debug_splats(&self, splats: Splats) {
         let imp = self.imp();

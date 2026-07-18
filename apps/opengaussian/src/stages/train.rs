@@ -69,7 +69,7 @@ mod imp {
         pub failed_page: adw::StatusPage,
         pub running: Cell<bool>,
         pub paused: Cell<bool>,
-        pub oom_retried: Cell<bool>,
+        pub last_splat_count: Cell<u32>,
         pub epoch: Cell<u64>,
         pub run_settings: RefCell<TrainSettings>,
         pub last_iter: Cell<u32>,
@@ -118,14 +118,14 @@ mod imp {
                 "Higher captures more view-dependent color",
                 (0.0, 3.0, 1.0, 3.0),
             );
-            let (splat_default, splat_subtitle) = match crate::gpu_mem::total_vram_mb() {
+            let (splat_default, splat_subtitle) = match crate::gpu_mem::available_vram_mb() {
                 Some(vram_mb) => {
                     let recommended = crate::gpu_mem::recommended_max_splats(vram_mb);
                     let rounded = (recommended / 100_000) * 100_000;
                     (
                         rounded.max(500_000) as f64,
                         format!(
-                            "Upper bound during densification — {:.0} GB VRAM detected, \
+                            "Upper bound during densification — {:.1} GB VRAM free, \
                              ~{:.1}M splats recommended",
                             vram_mb as f64 / 1024.0,
                             recommended as f64 / 1_000_000.0
@@ -383,12 +383,12 @@ impl TrainPanel {
             win.show_toast("Run pose recovery first");
             return;
         }
-        if let Some(vram_mb) = crate::gpu_mem::total_vram_mb() {
+        if let Some(vram_mb) = crate::gpu_mem::available_vram_mb() {
             let recommended = crate::gpu_mem::recommended_max_splats(vram_mb);
             let requested = imp.max_splats_row.value() as u64;
             if requested > recommended {
                 win.show_toast(&format!(
-                    "Max splats above the ~{:.1}M recommended for this GPU — training may run out of memory",
+                    "Max splats above the ~{:.1}M recommended for the free VRAM right now — training may run out of memory",
                     recommended as f64 / 1_000_000.0
                 ));
             }
@@ -408,7 +408,7 @@ impl TrainPanel {
 
         imp.running.set(true);
         imp.paused.set(false);
-        imp.oom_retried.set(false);
+        imp.last_splat_count.set(0);
         imp.last_iter.set(0);
         imp.elapsed_base.set(Duration::ZERO);
         imp.span_started.set(Some(Instant::now()));
@@ -538,6 +538,7 @@ impl TrainPanel {
     }
 
     fn set_splat_count(&self, count: u32) {
+        self.imp().last_splat_count.set(count);
         self.imp().splat_label.set_text(&format!(
             "{} splats",
             crate::chart_data::format_count(count)
@@ -715,34 +716,36 @@ impl TrainPanel {
         let imp = self.imp();
         tracing::error!("training failed: {msg}");
 
-        if is_oom(&msg) && !imp.oom_retried.get() {
-            imp.oom_retried.set(true);
-            let reduced = reduced_for_oom(&imp.run_settings.borrow());
-            if let Some(win) = self.window() {
-                win.set_splats_editable(false);
-                win.show_toast("Ran out of GPU memory — retrying with reduced settings.");
-            }
-            imp.last_iter.set(0);
-            imp.chart.clear();
-            imp.samples.borrow_mut().clear();
-            imp.paused.set(false);
-            imp.pause_content
-                .set_icon_name("media-playback-pause-symbolic");
-            imp.pause_content.set_label("Pause");
-            if imp.span_started.get().is_none() {
-                imp.span_started.set(Some(Instant::now()));
-            }
-            imp.status_label.set_text("Retrying with reduced settings…");
-            imp.progress.set_fraction(0.0);
-            imp.progress.set_text(None);
-            self.start_session(reduced);
-            return;
-        }
-
         imp.epoch.set(imp.epoch.get() + 1);
         imp.running.set(false);
         imp.paused.set(false);
-        imp.failed_page.set_description(Some(&msg));
+
+        let description = if is_oom(&msg) {
+            // A wgpu out-of-memory surfaces as a panic on the cubecl device
+            // thread, which can leave the in-process memory bookkeeping
+            // corrupt — every later kernel launch (a retried session, or the
+            // viewer drawing the splat view) then dies on memory_manage
+            // asserts. Drop the session and the viewer's splat view so
+            // nothing submits to the poisoned device, and tell the user to
+            // restart before training again.
+            if let Some(win) = self.window() {
+                win.train_session().borrow_mut().take();
+                win.viewport().clear_splat_view();
+            }
+            let reduced = reduced_for_oom(&imp.run_settings.borrow());
+            format!(
+                "Ran out of GPU memory at {} splats.\n\nLower Max splats (try {:.1}M) \
+                 or Max resolution (try {}), then restart the app before training \
+                 again — GPU state is unreliable after an out-of-memory error.",
+                crate::chart_data::format_count(imp.last_splat_count.get()),
+                reduced.max_splats as f64 / 1_000_000.0,
+                reduced.max_resolution,
+            )
+        } else {
+            msg.clone()
+        };
+
+        imp.failed_page.set_description(Some(&description));
         imp.state_stack.set_visible_child_name("failed");
         if let Some(win) = self.window() {
             win.set_splats_editable(win.train_session().borrow().is_some());
