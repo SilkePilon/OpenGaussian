@@ -1,4 +1,7 @@
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::gpu::{pick_discrete, scan_cards};
 
@@ -106,6 +109,167 @@ impl InstallMeta {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum InstallError {
+    #[error("download failed: {0}")]
+    Download(String),
+    #[error("CUDA build solve failed")]
+    CudaSolveFailed { log_tail: String },
+    #[error("package solve failed")]
+    SolveFailed { log_tail: String },
+    #[error("installed binaries failed verification: {0}")]
+    Verify(String),
+    #[error("installation cancelled")]
+    Cancelled,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub fn install(
+    dest: &Path,
+    variant: Variant,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<(), InstallError> {
+    std::fs::create_dir_all(dest)?;
+    ensure_micromamba(dest, progress)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(InstallError::Cancelled);
+    }
+    solve_env(dest, variant, cancel, progress)?;
+    link_and_verify(dest)?;
+    InstallMeta {
+        variant: variant.label().to_owned(),
+        installed_at_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    }
+    .save(dest)?;
+    progress("Installation complete".to_owned());
+    Ok(())
+}
+
+fn ensure_micromamba(dest: &Path, progress: &mut dyn FnMut(String)) -> Result<(), InstallError> {
+    let mm = dest.join("micromamba");
+    if is_executable_file(&mm) {
+        return Ok(());
+    }
+    let arch = std::env::consts::ARCH;
+    let url = micromamba_url(arch)
+        .ok_or_else(|| InstallError::Download(format!("unsupported architecture {arch}")))?;
+    progress("Downloading micromamba…".to_owned());
+    let response = ureq::get(url)
+        .call()
+        .map_err(|e| InstallError::Download(e.to_string()))?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| InstallError::Download(e.to_string()))?;
+    let tmp = dest.join("micromamba.partial");
+    std::fs::write(&tmp, &bytes)?;
+    make_executable_file(&tmp)?;
+    std::fs::rename(&tmp, &mm)?;
+    Ok(())
+}
+
+fn solve_env(
+    dest: &Path,
+    variant: Variant,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+) -> Result<(), InstallError> {
+    progress(format!(
+        "Solving COLMAP ({} build) + GLOMAP from conda-forge…",
+        variant.label()
+    ));
+    let mut child = Command::new(dest.join("micromamba"))
+        .args(["create", "-y", "-r"])
+        .arg(dest.join("mamba"))
+        .arg("-p")
+        .arg(dest.join("env"))
+        .args(["-c", "conda-forge", variant.colmap_spec(), "glomap=*=cpu*"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_thread = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            lines.push(line);
+        }
+        lines
+    });
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(InstallError::Cancelled);
+        }
+        if tail.len() >= 40 {
+            tail.pop_front();
+        }
+        tail.push_back(line.clone());
+        progress(line);
+    }
+    let stderr_lines = stderr_thread.join().unwrap_or_default();
+    let status = child.wait()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(InstallError::Cancelled);
+    }
+    if !status.success() {
+        tail.extend(stderr_lines.into_iter().rev().take(20).rev());
+        let log_tail = tail.into_iter().collect::<Vec<_>>().join("\n");
+        return Err(match variant {
+            Variant::Cuda => InstallError::CudaSolveFailed { log_tail },
+            Variant::Cpu => InstallError::SolveFailed { log_tail },
+        });
+    }
+    Ok(())
+}
+
+fn link_and_verify(dest: &Path) -> Result<(), InstallError> {
+    let bin = dest.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    for name in ["colmap", "glomap"] {
+        let link = bin.join(name);
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(dest.join("env/bin").join(name), &link)?;
+    }
+    for name in ["colmap", "glomap"] {
+        let ok = Command::new(bin.join(name))
+            .arg("--help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            for cleanup in ["colmap", "glomap"] {
+                let _ = std::fs::remove_file(bin.join(cleanup));
+            }
+            return Err(InstallError::Verify(format!("{name} --help failed")));
+        }
+    }
+    Ok(())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn make_executable_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +358,52 @@ mod tests {
         meta.save(tmp.path()).unwrap();
         assert_eq!(InstallMeta::load(tmp.path()), Some(meta));
         assert_eq!(InstallMeta::load(&tmp.path().join("nope")), None);
+    }
+
+    #[test]
+    fn ensure_micromamba_skips_existing_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mm = tmp.path().join("micromamba");
+        std::fs::write(&mm, "#!/bin/sh\nexit 0\n").unwrap();
+        make_executable(&mm);
+        ensure_micromamba(tmp.path(), &mut |_| {}).unwrap();
+        assert_eq!(std::fs::read(&mm).unwrap(), b"#!/bin/sh\nexit 0\n");
+    }
+
+    #[test]
+    fn verify_failure_removes_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_bin = tmp.path().join("env/bin");
+        std::fs::create_dir_all(&env_bin).unwrap();
+        for name in ["colmap", "glomap"] {
+            let target = env_bin.join(name);
+            std::fs::write(&target, "#!/bin/sh\nexit 1\n").unwrap();
+            make_executable(&target);
+        }
+        let err = link_and_verify(tmp.path()).unwrap_err();
+        assert!(matches!(err, InstallError::Verify(_)));
+        assert!(!tmp.path().join("bin/colmap").exists());
+        assert!(!tmp.path().join("bin/glomap").exists());
+    }
+
+    #[test]
+    fn link_and_verify_accepts_working_binaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_bin = tmp.path().join("env/bin");
+        std::fs::create_dir_all(&env_bin).unwrap();
+        for name in ["colmap", "glomap"] {
+            let target = env_bin.join(name);
+            std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+            make_executable(&target);
+        }
+        link_and_verify(tmp.path()).unwrap();
+        assert!(tmp.path().join("bin/colmap").exists());
+    }
+
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
     }
 }

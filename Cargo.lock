@@ -5969,6 +5969,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "ureq 2.12.1",
 ]
 
 [[package]]
