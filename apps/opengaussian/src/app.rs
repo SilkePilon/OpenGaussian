@@ -22,6 +22,21 @@ mod imp {
     impl ObjectImpl for App {}
 
     impl ApplicationImpl for App {
+        fn startup(&self) {
+            self.parent_startup();
+            // App-wide CSS: step-indicator pills, drop-hover highlight,
+            // thumbnail fade-in (see style.css).
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(include_str!("style.css"));
+            if let Some(display) = gtk::gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+            }
+        }
+
         fn activate(&self) {
             self.parent_activate();
             use adw::prelude::*;

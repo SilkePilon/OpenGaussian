@@ -21,7 +21,7 @@ use og_core::pipeline::{Stage, StageStatus};
 use og_sfm::{Matcher, SfmBinaries, SfmError, SfmEvent, SfmPhase, SfmResult};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Cap on retained log lines; the oldest are dropped beyond this so a long
@@ -38,6 +38,45 @@ enum RunEvent {
     Finished(Result<SfmResult, SfmError>),
 }
 
+/// The SfM phases in pipeline order, with their checklist row titles.
+const PHASES: [(SfmPhase, &str); 3] = [
+    (SfmPhase::Features, "Extract features"),
+    (SfmPhase::Matching, "Match features"),
+    (SfmPhase::Mapping, "Build map"),
+];
+
+fn phase_index(phase: SfmPhase) -> usize {
+    PHASES
+        .iter()
+        .position(|(p, _)| *p == phase)
+        .expect("phase is always in PHASES")
+}
+
+/// Display state of one checklist row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhaseUi {
+    Pending,
+    Active,
+    Done,
+}
+
+/// Row states when `active` is running (`active == PHASES.len()` marks the
+/// whole pipeline finished).
+fn phase_ui_states(active: usize) -> [PhaseUi; PHASES.len()] {
+    std::array::from_fn(|i| match i.cmp(&active) {
+        std::cmp::Ordering::Less => PhaseUi::Done,
+        std::cmp::Ordering::Equal => PhaseUi::Active,
+        std::cmp::Ordering::Greater => PhaseUi::Pending,
+    })
+}
+
+/// One phase-checklist row's widgets, kept for state updates.
+pub struct PhaseRow {
+    row: adw::ActionRow,
+    spinner: adw::Spinner,
+    check: gtk::Image,
+}
+
 mod imp {
     use super::*;
 
@@ -52,7 +91,14 @@ mod imp {
         /// Shows the sparse cloud + frusta in the pop-out; visible once SfM
         /// has completed.
         pub view_btn: gtk::Button,
-        pub phase_label: gtk::Label,
+        /// "Recovering camera poses…" (or "Cancelling…") over the checklist.
+        pub running_title: gtk::Label,
+        /// One checklist row per [`PHASES`] entry.
+        pub phase_rows: RefCell<Vec<PhaseRow>>,
+        /// Index into [`PHASES`] of the phase currently running, if any.
+        pub active_phase: Cell<Option<usize>>,
+        pub elapsed_label: gtk::Label,
+        pub run_started: Cell<Option<Instant>>,
         pub progress: gtk::ProgressBar,
         pub cancel_btn: gtk::Button,
         pub failed_page: adw::StatusPage,
@@ -95,7 +141,12 @@ mod imp {
             list.set_selection_mode(gtk::SelectionMode::None);
             list.append(&self.matcher_row);
 
-            self.run_btn.set_label("Run Pose Recovery");
+            self.run_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("find-location-symbolic")
+                    .label("Run Pose Recovery")
+                    .build(),
+            ));
             self.run_btn.add_css_class("suggested-action");
             self.run_btn.add_css_class("pill");
             self.run_btn.set_halign(gtk::Align::Center);
@@ -112,7 +163,12 @@ mod imp {
             ready_box.append(&list);
             ready_box.append(&self.run_btn);
 
-            self.view_btn.set_label("Open 3D View");
+            self.view_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("view-reveal-symbolic")
+                    .label("Open 3D View")
+                    .build(),
+            ));
             self.view_btn.add_css_class("pill");
             self.view_btn.set_halign(gtk::Align::Center);
             self.view_btn.set_action_name(Some("win.open-3d-view"));
@@ -125,7 +181,13 @@ mod imp {
                 .build();
 
             // --- "missing": binaries not found ---
-            let check_btn = gtk::Button::with_label("Check Again");
+            let check_btn = gtk::Button::new();
+            check_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("view-refresh-symbolic")
+                    .label("Check Again")
+                    .build(),
+            ));
             check_btn.add_css_class("pill");
             check_btn.set_halign(gtk::Align::Center);
             let missing_page = adw::StatusPage::builder()
@@ -139,17 +201,54 @@ mod imp {
                 .child(&check_btn)
                 .build();
 
-            // --- "running": phase label + progress + cancel ---
-            self.phase_label.add_css_class("title-2");
-            self.progress.set_show_text(true);
-            self.cancel_btn.set_label("Cancel");
+            // --- "running": phase checklist + progress + elapsed + cancel.
+            // The checklist is the no-log-reading progress story: one row
+            // per SfM phase with pending/spinner/checkmark states and the
+            // live counter in the active row's subtitle. ---
+            self.running_title.add_css_class("title-2");
+            self.running_title.set_text("Recovering camera poses…");
+
+            let phase_list = gtk::ListBox::new();
+            phase_list.add_css_class("boxed-list");
+            phase_list.set_selection_mode(gtk::SelectionMode::None);
+            let mut phase_rows = Vec::new();
+            for (_, title) in PHASES {
+                let row = adw::ActionRow::builder().title(title).build();
+                let spinner = adw::Spinner::new();
+                spinner.set_visible(false);
+                let check = gtk::Image::from_icon_name("object-select-symbolic");
+                check.add_css_class("success");
+                check.set_visible(false);
+                row.add_suffix(&spinner);
+                row.add_suffix(&check);
+                phase_list.append(&row);
+                phase_rows.push(PhaseRow {
+                    row,
+                    spinner,
+                    check,
+                });
+            }
+            *self.phase_rows.borrow_mut() = phase_rows;
+
+            self.elapsed_label.add_css_class("dim-label");
+            self.elapsed_label.add_css_class("numeric");
+            self.elapsed_label.set_halign(gtk::Align::Center);
+
+            self.cancel_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("process-stop-symbolic")
+                    .label("Cancel")
+                    .build(),
+            ));
             self.cancel_btn.add_css_class("pill");
             self.cancel_btn.set_halign(gtk::Align::Center);
 
             let running_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
             running_box.set_valign(gtk::Align::Center);
-            running_box.append(&self.phase_label);
+            running_box.append(&self.running_title);
+            running_box.append(&phase_list);
             running_box.append(&self.progress);
+            running_box.append(&self.elapsed_label);
             running_box.append(&self.cancel_btn);
             let running_clamp = adw::Clamp::builder()
                 .maximum_size(480)
@@ -158,7 +257,13 @@ mod imp {
 
             // --- "failed": error status page (title/description set per
             // error); scrolled because a stderr tail can be many lines ---
-            let retry_btn = gtk::Button::with_label("Try Again");
+            let retry_btn = gtk::Button::new();
+            retry_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("view-refresh-symbolic")
+                    .label("Try Again")
+                    .build(),
+            ));
             retry_btn.add_css_class("pill");
             retry_btn.set_halign(gtk::Align::Center);
             self.failed_page
@@ -169,6 +274,9 @@ mod imp {
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .build();
 
+            self.state_stack
+                .set_transition_type(gtk::StackTransitionType::Crossfade);
+            self.state_stack.set_transition_duration(200);
             self.state_stack.add_named(&ready_clamp, Some("ready"));
             self.state_stack.add_named(&missing_page, Some("missing"));
             self.state_stack.add_named(&running_clamp, Some("running"));
@@ -368,21 +476,31 @@ impl PosesPanel {
         imp.running.set(true);
         imp.mapping.set(false);
         imp.banner.set_revealed(false);
-        imp.phase_label.set_text("Starting…");
+        imp.running_title.set_text("Recovering camera poses…");
+        imp.active_phase.set(None);
+        self.set_phase_ui(&[PhaseUi::Pending; PHASES.len()]);
+        imp.run_started.set(Some(Instant::now()));
+        imp.elapsed_label.set_text("0:00");
         imp.progress.set_fraction(0.0);
-        imp.progress.set_text(None);
         imp.cancel_btn.set_sensitive(true);
         imp.log_view.buffer().set_text("");
         imp.log_expander.set_visible(true);
         imp.state_stack.set_visible_child_name("running");
         win.set_stage_status(Stage::Poses, &StageStatus::Running);
 
-        // Pulse timer: active only during Mapping (no usable counters).
+        // Pulse timer: bar pulses only during Mapping (no usable counters);
+        // the elapsed clock updates on the same tick.
         let weak = self.downgrade();
         glib::timeout_add_local(Duration::from_millis(120), move || match weak.upgrade() {
             Some(panel) if panel.imp().running.get() => {
                 if panel.imp().mapping.get() {
                     panel.imp().progress.pulse();
+                }
+                if let Some(started) = panel.imp().run_started.get() {
+                    panel
+                        .imp()
+                        .elapsed_label
+                        .set_text(&super::format_duration_secs(started.elapsed().as_secs()));
                 }
                 glib::ControlFlow::Continue
             }
@@ -437,7 +555,22 @@ impl PosesPanel {
         if let Some(token) = imp.cancel_token.borrow().as_ref() {
             token.cancel();
             imp.cancel_btn.set_sensitive(false);
-            imp.phase_label.set_text("Cancelling…");
+            imp.running_title.set_text("Cancelling…");
+        }
+    }
+
+    /// Apply one display state per checklist row.
+    fn set_phase_ui(&self, states: &[PhaseUi; PHASES.len()]) {
+        for (widgets, state) in self.imp().phase_rows.borrow().iter().zip(states) {
+            widgets.spinner.set_visible(*state == PhaseUi::Active);
+            widgets.check.set_visible(*state == PhaseUi::Done);
+            widgets.row.set_opacity(match state {
+                PhaseUi::Pending => 0.45,
+                _ => 1.0,
+            });
+            if *state != PhaseUi::Active {
+                widgets.row.set_subtitle("");
+            }
         }
     }
 
@@ -446,17 +579,15 @@ impl PosesPanel {
         match event {
             SfmEvent::Phase(phase) => {
                 imp.mapping.set(phase == SfmPhase::Mapping);
-                let label = match phase {
-                    SfmPhase::Features => "Extracting features",
-                    SfmPhase::Matching => "Matching features",
-                    SfmPhase::Mapping => "Mapping",
-                };
-                imp.phase_label.set_text(label);
+                let index = phase_index(phase);
+                imp.active_phase.set(Some(index));
+                self.set_phase_ui(&phase_ui_states(index));
+                if phase == SfmPhase::Mapping
+                    && let Some(widgets) = imp.phase_rows.borrow().get(index)
+                {
+                    widgets.row.set_subtitle("This can take a while…");
+                }
                 imp.progress.set_fraction(0.0);
-                imp.progress.set_text(match phase {
-                    SfmPhase::Mapping => Some("This can take a while…"),
-                    _ => None,
-                });
             }
             SfmEvent::Progress { done, total } => {
                 // Mapping keeps pulsing: GLOMAP's counters do not track
@@ -464,7 +595,11 @@ impl PosesPanel {
                 if !imp.mapping.get() && total > 0 {
                     imp.progress
                         .set_fraction(f64::from(done) / f64::from(total));
-                    imp.progress.set_text(Some(&format!("{done} / {total}")));
+                    if let Some(index) = imp.active_phase.get()
+                        && let Some(widgets) = imp.phase_rows.borrow().get(index)
+                    {
+                        widgets.row.set_subtitle(&format!("{done} / {total}"));
+                    }
                 }
             }
             SfmEvent::Log(line) => self.append_log(&line),
@@ -500,11 +635,14 @@ impl PosesPanel {
         let imp = self.imp();
         imp.running.set(false);
         imp.mapping.set(false);
+        imp.run_started.set(None);
         imp.cancel_token.borrow_mut().take();
         let Some(win) = self.window() else { return };
 
         match result {
             Ok(SfmResult { registered, total }) => {
+                // All phases done (visible during the crossfade to ready).
+                self.set_phase_ui(&phase_ui_states(PHASES.len()));
                 if let Some(project) = win.project() {
                     let mut p = project.borrow_mut();
                     p.meta.sfm.registered = registered;
@@ -586,4 +724,26 @@ async fn run_pipeline(
         cancel,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_states_walk_the_checklist() {
+        use PhaseUi::{Active, Done, Pending};
+        assert_eq!(phase_ui_states(0), [Active, Pending, Pending]);
+        assert_eq!(phase_ui_states(1), [Done, Active, Pending]);
+        assert_eq!(phase_ui_states(2), [Done, Done, Active]);
+        // PHASES.len() marks the whole pipeline finished.
+        assert_eq!(phase_ui_states(PHASES.len()), [Done, Done, Done]);
+    }
+
+    #[test]
+    fn phase_index_matches_pipeline_order() {
+        assert_eq!(phase_index(SfmPhase::Features), 0);
+        assert_eq!(phase_index(SfmPhase::Matching), 1);
+        assert_eq!(phase_index(SfmPhase::Mapping), 2);
+    }
 }

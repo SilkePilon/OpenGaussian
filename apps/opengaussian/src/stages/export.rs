@@ -106,6 +106,7 @@ mod imp {
             self.btn_label.set_text("Export…");
             let btn_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             btn_box.set_halign(gtk::Align::Center);
+            btn_box.append(&gtk::Image::from_icon_name("document-save-symbolic"));
             btn_box.append(&self.btn_spinner);
             btn_box.append(&self.btn_label);
             self.export_btn.set_child(Some(&btn_box));
@@ -128,11 +129,23 @@ mod imp {
             // --- "done": transient success page after an export ---
             self.done_page.set_icon_name(Some("object-select-symbolic"));
             self.done_page.set_title("Export Complete");
-            let open_btn = gtk::Button::with_label("Open Folder");
+            let open_btn = gtk::Button::new();
+            open_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("folder-open-symbolic")
+                    .label("Open Folder")
+                    .build(),
+            ));
             open_btn.add_css_class("suggested-action");
             open_btn.add_css_class("pill");
             open_btn.set_halign(gtk::Align::Center);
-            let again_btn = gtk::Button::with_label("Export Again");
+            let again_btn = gtk::Button::new();
+            again_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("view-refresh-symbolic")
+                    .label("Export Again")
+                    .build(),
+            ));
             again_btn.add_css_class("pill");
             again_btn.set_halign(gtk::Align::Center);
             let done_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -140,6 +153,9 @@ mod imp {
             done_box.append(&again_btn);
             self.done_page.set_child(Some(&done_box));
 
+            self.state_stack
+                .set_transition_type(gtk::StackTransitionType::Crossfade);
+            self.state_stack.set_transition_duration(200);
             self.state_stack.add_named(&locked_page, Some("locked"));
             self.state_stack.add_named(&ready_scrolled, Some("ready"));
             self.state_stack.add_named(&self.done_page, Some("done"));

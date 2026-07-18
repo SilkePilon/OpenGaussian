@@ -1,0 +1,34 @@
+/* App-wide styling: step-indicator pills, drag-and-drop hover highlight,
+ * and the thumbnail fade-in animation. Loaded by App::startup. */
+
+.step-item {
+  padding: 3px 10px;
+  border-radius: 99px;
+  color: alpha(currentColor, 0.55);
+}
+
+.step-item.current {
+  background: alpha(@accent_bg_color, 0.15);
+  color: @accent_color;
+  font-weight: bold;
+}
+
+.step-item.done {
+  color: @success_color;
+}
+
+.drop-hover {
+  outline: 2px dashed @accent_bg_color;
+  outline-offset: -4px;
+  border-radius: 12px;
+  background: alpha(@accent_bg_color, 0.08);
+}
+
+@keyframes thumb-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.thumb-in {
+  animation: thumb-in 250ms ease-out;
+}

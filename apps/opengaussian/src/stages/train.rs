@@ -22,6 +22,7 @@ use glib::clone;
 use og_core::pipeline::{Stage, StageStatus};
 use og_train::{TrainEvent, TrainSession, TrainSettings};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::metrics_chart::{MetricsChart, Series};
@@ -47,6 +48,21 @@ fn reduced_for_oom(settings: &TrainSettings) -> TrainSettings {
     }
 }
 
+/// How far back the steps/sec rate window reaches.
+const RATE_WINDOW: Duration = Duration::from_secs(15);
+
+/// Steps/sec and ETA seconds from `d_iter` steps over `dt`, with
+/// `remaining` steps to go. `None` until the window is meaningful (at
+/// least one second and one step), so early noise never shows.
+fn rate_and_eta(d_iter: u32, dt: Duration, remaining: u32) -> Option<(f64, u64)> {
+    if d_iter == 0 || dt < Duration::from_secs(1) {
+        return None;
+    }
+    let rate = f64::from(d_iter) / dt.as_secs_f64();
+    let eta = (f64::from(remaining) / rate).round() as u64;
+    Some((rate, eta))
+}
+
 mod imp {
     use super::*;
 
@@ -65,7 +81,15 @@ mod imp {
         pub status_label: gtk::Label,
         pub progress: gtk::ProgressBar,
         pub splat_label: gtk::Label,
+        pub rate_label: gtk::Label,
+        pub eta_label: gtk::Label,
         pub elapsed_label: gtk::Label,
+        /// (time, iteration) samples inside [`RATE_WINDOW`], newest last.
+        pub samples: RefCell<VecDeque<(Instant, u32)>>,
+        /// Total steps of the running session, from the last Step event.
+        pub last_total: Cell<u32>,
+        /// The Pause button's icon+label, flipped for Pause/Resume.
+        pub pause_content: adw::ButtonContent,
         pub chart: MetricsChart,
         pub pause_btn: gtk::Button,
         pub stop_btn: gtk::Button,
@@ -158,7 +182,12 @@ mod imp {
             group.add(&self.max_res_row);
             group.add(&self.eval_row);
 
-            self.start_btn.set_label("Start Training");
+            self.start_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("media-playback-start-symbolic")
+                    .label("Start Training")
+                    .build(),
+            ));
             self.start_btn.add_css_class("suggested-action");
             self.start_btn.add_css_class("pill");
             self.start_btn.set_halign(gtk::Align::Center);
@@ -175,24 +204,41 @@ mod imp {
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .build();
 
-            // --- "running": status + progress + readouts + chart + controls ---
+            // --- "running": status + progress + readouts + chart + controls.
+            // The readout row (splats · steps/s · time left · elapsed) is
+            // the no-log-reading progress story for training. ---
             self.status_label.add_css_class("title-4");
             self.progress.set_show_text(true);
-            self.splat_label.add_css_class("dim-label");
-            self.splat_label.add_css_class("numeric");
-            self.elapsed_label.add_css_class("dim-label");
-            self.elapsed_label.add_css_class("numeric");
+            for label in [
+                &self.splat_label,
+                &self.rate_label,
+                &self.eta_label,
+                &self.elapsed_label,
+            ] {
+                label.add_css_class("dim-label");
+                label.add_css_class("numeric");
+            }
 
             let readouts = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             readouts.append(&self.splat_label);
+            readouts.append(&self.rate_label);
             let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             spacer.set_hexpand(true);
             readouts.append(&spacer);
+            readouts.append(&self.eta_label);
             readouts.append(&self.elapsed_label);
 
-            self.pause_btn.set_label("Pause");
+            self.pause_content
+                .set_icon_name("media-playback-pause-symbolic");
+            self.pause_content.set_label("Pause");
+            self.pause_btn.set_child(Some(&self.pause_content));
             self.pause_btn.add_css_class("pill");
-            self.stop_btn.set_label("Stop");
+            self.stop_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("media-playback-stop-symbolic")
+                    .label("Stop")
+                    .build(),
+            ));
             self.stop_btn.add_css_class("pill");
             self.stop_btn.add_css_class("destructive-action");
             let controls = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -200,7 +246,12 @@ mod imp {
             controls.append(&self.pause_btn);
             controls.append(&self.stop_btn);
 
-            self.view_btn.set_label("Open 3D View");
+            self.view_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("view-reveal-symbolic")
+                    .label("Open 3D View")
+                    .build(),
+            ));
             self.view_btn.add_css_class("pill");
             self.view_btn.set_action_name(Some("win.open-3d-view"));
             controls.append(&self.view_btn);
@@ -217,7 +268,13 @@ mod imp {
                 .build();
 
             // --- "failed": error status page (description set per error) ---
-            let retry_btn = gtk::Button::with_label("Back to Settings");
+            let retry_btn = gtk::Button::new();
+            retry_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("go-previous-symbolic")
+                    .label("Back to Settings")
+                    .build(),
+            ));
             retry_btn.add_css_class("pill");
             retry_btn.set_halign(gtk::Align::Center);
             self.failed_page
@@ -236,6 +293,9 @@ mod imp {
                 .description("Training requires a Vulkan-capable GPU.")
                 .build();
 
+            self.state_stack
+                .set_transition_type(gtk::StackTransitionType::Crossfade);
+            self.state_stack.set_transition_duration(200);
             self.state_stack
                 .add_named(&settings_scrolled, Some("settings"));
             self.state_stack.add_named(&running_clamp, Some("running"));
@@ -392,8 +452,14 @@ impl TrainPanel {
         imp.progress.set_fraction(0.0);
         imp.progress.set_text(None);
         imp.splat_label.set_text("0 splats");
+        imp.rate_label.set_text("");
+        imp.eta_label.set_text("");
         imp.elapsed_label.set_text("0:00");
-        imp.pause_btn.set_label("Pause");
+        imp.samples.borrow_mut().clear();
+        imp.last_total.set(0);
+        imp.pause_content
+            .set_icon_name("media-playback-pause-symbolic");
+        imp.pause_content.set_label("Pause");
         imp.state_stack.set_visible_child_name("running");
         win.refresh_stage_statuses(); // Export re-locks after the meta reset.
         win.set_stage_status(Stage::Train, &StageStatus::Running);
@@ -474,11 +540,26 @@ impl TrainPanel {
             }
             TrainEvent::Step { iter, total } => {
                 imp.last_iter.set(iter);
+                imp.last_total.set(total);
                 if total > 0 {
                     imp.progress
                         .set_fraction(f64::from(iter) / f64::from(total));
                 }
                 imp.progress.set_text(Some(&format!("{iter} / {total}")));
+                // Feed the steps/sec window (skipped while paused so a
+                // resume does not average in the idle gap).
+                if !imp.paused.get() {
+                    let mut samples = imp.samples.borrow_mut();
+                    let now = Instant::now();
+                    samples.push_back((now, iter));
+                    while let Some((t, _)) = samples.front() {
+                        if now.duration_since(*t) > RATE_WINDOW {
+                            samples.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                }
             }
             TrainEvent::Refined { splat_count } => {
                 self.set_splat_count(splat_count);
@@ -511,13 +592,42 @@ impl TrainPanel {
         if let Some(started) = imp.span_started.get() {
             total += started.elapsed();
         }
-        let secs = total.as_secs();
-        let text = if secs >= 3600 {
-            format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
-        } else {
-            format!("{}:{:02}", secs / 60, secs % 60)
-        };
-        imp.elapsed_label.set_text(&text);
+        imp.elapsed_label
+            .set_text(&super::format_duration_secs(total.as_secs()));
+        self.update_rate_eta();
+    }
+
+    /// Refresh the steps/sec and ETA readouts from the sample window.
+    /// Blank while paused, before the window stabilizes, or when done.
+    fn update_rate_eta(&self) {
+        let imp = self.imp();
+        let estimate = (!imp.paused.get())
+            .then(|| {
+                let samples = imp.samples.borrow();
+                let (first_t, first_i) = samples.front()?;
+                let (last_t, last_i) = samples.back()?;
+                let remaining = imp.last_total.get().saturating_sub(*last_i);
+                if remaining == 0 {
+                    return None;
+                }
+                rate_and_eta(
+                    last_i.saturating_sub(*first_i),
+                    last_t.duration_since(*first_t),
+                    remaining,
+                )
+            })
+            .flatten();
+        match estimate {
+            Some((rate, eta)) => {
+                imp.rate_label.set_text(&format!("{rate:.1} steps/s"));
+                imp.eta_label
+                    .set_text(&format!("~{} left", super::format_duration_secs(eta)));
+            }
+            None => {
+                imp.rate_label.set_text("");
+                imp.eta_label.set_text("");
+            }
+        }
     }
 
     /// Pause/Resume toggle. Pausing freezes the training driver (a step
@@ -536,7 +646,9 @@ impl TrainPanel {
             session.resume();
             imp.paused.set(false);
             imp.span_started.set(Some(Instant::now()));
-            imp.pause_btn.set_label("Pause");
+            imp.pause_content
+                .set_icon_name("media-playback-pause-symbolic");
+            imp.pause_content.set_label("Pause");
             imp.status_label.set_text("Training…");
         } else {
             session.pause();
@@ -545,7 +657,12 @@ impl TrainPanel {
                 imp.elapsed_base
                     .set(imp.elapsed_base.get() + started.elapsed());
             }
-            imp.pause_btn.set_label("Resume");
+            // A fresh window on resume: pre-pause samples would fold the
+            // idle gap into the rate.
+            imp.samples.borrow_mut().clear();
+            imp.pause_content
+                .set_icon_name("media-playback-start-symbolic");
+            imp.pause_content.set_label("Resume");
             imp.status_label.set_text("Paused");
         }
     }
@@ -618,8 +735,11 @@ impl TrainPanel {
             // but keep the elapsed clock going — it is one user-visible run.
             imp.last_iter.set(0);
             imp.chart.clear();
+            imp.samples.borrow_mut().clear();
             imp.paused.set(false);
-            imp.pause_btn.set_label("Pause");
+            imp.pause_content
+                .set_icon_name("media-playback-pause-symbolic");
+            imp.pause_content.set_label("Pause");
             if imp.span_started.get().is_none() {
                 imp.span_started.set(Some(Instant::now()));
             }
@@ -702,6 +822,19 @@ mod tests {
         assert_eq!(reduced.total_steps, base.total_steps);
         assert_eq!(reduced.sh_degree, base.sh_degree);
         assert_eq!(reduced.eval_every, base.eval_every);
+    }
+
+    #[test]
+    fn rate_and_eta_needs_a_meaningful_window() {
+        assert_eq!(rate_and_eta(0, Duration::from_secs(10), 100), None);
+        assert_eq!(rate_and_eta(50, Duration::from_millis(500), 100), None);
+    }
+
+    #[test]
+    fn rate_and_eta_estimates_from_the_window() {
+        let (rate, eta) = rate_and_eta(100, Duration::from_secs(10), 3000).unwrap();
+        assert!((rate - 10.0).abs() < 1e-9);
+        assert_eq!(eta, 300);
     }
 
     #[test]

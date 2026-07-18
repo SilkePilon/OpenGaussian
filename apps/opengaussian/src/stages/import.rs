@@ -87,8 +87,18 @@ mod imp {
             let obj = self.obj();
 
             // --- Header: add buttons + image count ---
-            self.add_images_btn.set_label("Add Images…");
-            self.add_video_btn.set_label("Add Video…");
+            self.add_images_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("image-x-generic-symbolic")
+                    .label("Add Images…")
+                    .build(),
+            ));
+            self.add_video_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("video-x-generic-symbolic")
+                    .label("Add Video…")
+                    .build(),
+            ));
             self.count_label.add_css_class("dim-label");
             self.count_label.set_hexpand(true);
             self.count_label.set_halign(gtk::Align::End);
@@ -131,6 +141,9 @@ mod imp {
                 .vexpand(true)
                 .build();
 
+            self.content_switcher
+                .set_transition_type(gtk::StackTransitionType::Crossfade);
+            self.content_switcher.set_transition_duration(200);
             self.content_switcher.add_named(&empty, Some("empty"));
             self.content_switcher.add_named(&scrolled, Some("grid"));
             self.content_switcher.set_visible_child_name("empty");
@@ -180,13 +193,31 @@ mod imp {
             obj.connect_map(|obj| obj.refresh_thumbnails(false));
 
             // Drop target: a video file, image files, or image folders.
+            // While a drag hovers the panel, a dashed accent outline shows
+            // the drop will land here (see style.css `.drop-hover`).
             let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+            drop.connect_enter(clone!(
+                #[weak]
+                obj,
+                #[upgrade_or]
+                gdk::DragAction::empty(),
+                move |_, _, _| {
+                    obj.add_css_class("drop-hover");
+                    gdk::DragAction::COPY
+                }
+            ));
+            drop.connect_leave(clone!(
+                #[weak]
+                obj,
+                move |_| obj.remove_css_class("drop-hover")
+            ));
             drop.connect_drop(clone!(
                 #[weak]
                 obj,
                 #[upgrade_or]
                 false,
                 move |_, value, _, _| {
+                    obj.remove_css_class("drop-hover");
                     let Ok(list) = value.get::<gdk::FileList>() else {
                         return false;
                     };
@@ -685,6 +716,7 @@ impl ImportPanel {
                 picture.set_content_fit(gtk::ContentFit::Cover);
                 picture.set_overflow(gtk::Overflow::Hidden);
                 picture.add_css_class("card");
+                picture.add_css_class("thumb-in"); // fade-in (style.css)
                 imp.flow.insert(&picture, -1);
             }
         });

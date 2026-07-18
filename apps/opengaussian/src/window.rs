@@ -27,6 +27,8 @@ mod imp {
         pub stage_pages: RefCell<Vec<adw::NavigationPage>>,
         /// "Continue to …" button per stage page; `None` for the last stage.
         pub next_btns: RefCell<Vec<Option<gtk::Button>>>,
+        /// Step indicator per stage page (each page shows all four pills).
+        pub step_indicators: RefCell<Vec<crate::step_indicator::StepIndicator>>,
         /// The shared 3D viewport (one per process — it owns the Viewer).
         /// Constructed eagerly (warm-up registers the burn device) but only
         /// parented while the pop-out viewer window is open (Task 3).
@@ -63,21 +65,30 @@ mod imp {
             let stages = Stage::all();
             let mut pages = Vec::new();
             let mut next_btns = Vec::new();
+            let mut indicators = Vec::new();
             for (i, (stage, panel)) in stages.iter().zip(&panels).enumerate() {
                 let header = adw::HeaderBar::new();
-                header.set_title_widget(Some(&adw::WindowTitle::new(
-                    &stage.to_string(),
-                    &format!("Step {} of {}", i + 1, stages.len()),
-                )));
+                header.set_title_widget(Some(&adw::WindowTitle::new(&stage.to_string(), "")));
                 #[cfg(debug_assertions)]
                 header.pack_end(&obj.debug_menu_button());
 
                 let toolbar = adw::ToolbarView::new();
                 toolbar.add_top_bar(&header);
+                // Step pills under the header: position + completion at a
+                // glance (replaces the "Step N of M" subtitle).
+                let indicator = crate::step_indicator::StepIndicator::new(*stage);
+                toolbar.add_top_bar(&indicator);
+                indicators.push(indicator);
                 toolbar.set_content(Some(panel));
 
                 let next_btn = stages.get(i + 1).map(|next_stage| {
-                    let btn = gtk::Button::with_label(&format!("Continue to {next_stage}"));
+                    let btn = gtk::Button::new();
+                    btn.set_child(Some(
+                        &adw::ButtonContent::builder()
+                            .icon_name("go-next-symbolic")
+                            .label(format!("Continue to {next_stage}"))
+                            .build(),
+                    ));
                     btn.add_css_class("suggested-action");
                     btn.add_css_class("pill");
                     btn.set_halign(gtk::Align::Center);
@@ -108,6 +119,7 @@ mod imp {
             self.nav_view.add(&pages[0]); // Import is the root page.
             *self.stage_pages.borrow_mut() = pages;
             *self.next_btns.borrow_mut() = next_btns;
+            *self.step_indicators.borrow_mut() = indicators;
 
             // Surface which adapter won (hybrid laptops: dedicated GPU must
             // beat the iGPU — og-viewer ranks DiscreteGpu first) as the
@@ -127,6 +139,9 @@ mod imp {
 
             // --- Welcome / wizard stack behind a toast overlay ---
             let welcome = crate::welcome::Welcome::new();
+            self.main_stack
+                .set_transition_type(gtk::StackTransitionType::Crossfade);
+            self.main_stack.set_transition_duration(250);
             self.main_stack.add_named(&welcome, Some("welcome"));
             self.main_stack.add_named(&self.nav_view, Some("wizard"));
             self.main_stack.set_visible_child_name("welcome");
@@ -212,13 +227,17 @@ impl Window {
     }
 
     /// Reflect one stage's status on its wizard page: the "Continue to …"
-    /// button is only sensitive once the stage is Done.
+    /// button is only sensitive once the stage is Done, and every page's
+    /// step indicator marks the stage's pill done or not.
     pub fn set_stage_status(&self, stage: Stage, status: &StageStatus) {
+        let done = matches!(status, StageStatus::Done);
+        for indicator in self.imp().step_indicators.borrow().iter() {
+            indicator.set_done(stage, done);
+        }
         let btns = self.imp().next_btns.borrow();
         let Some(Some(btn)) = btns.get(stage_index(stage)) else {
             return; // Last stage has no Next button.
         };
-        let done = matches!(status, StageStatus::Done);
         btn.set_sensitive(done);
         btn.set_tooltip_text(match status {
             StageStatus::Done => None,

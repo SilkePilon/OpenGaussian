@@ -28,7 +28,13 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
 
-            let new_btn = gtk::Button::with_label("New Project…");
+            let new_btn = gtk::Button::new();
+            new_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("folder-new-symbolic")
+                    .label("New Project…")
+                    .build(),
+            ));
             new_btn.add_css_class("suggested-action");
             new_btn.add_css_class("pill");
             new_btn.connect_clicked(clone!(
@@ -37,7 +43,13 @@ mod imp {
                 move |_| obj.new_project_flow()
             ));
 
-            let open_btn = gtk::Button::with_label("Open Project…");
+            let open_btn = gtk::Button::new();
+            open_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("folder-open-symbolic")
+                    .label("Open Project…")
+                    .build(),
+            ));
             open_btn.add_css_class("pill");
             open_btn.connect_clicked(clone!(
                 #[weak]
@@ -66,6 +78,7 @@ mod imp {
                         .subtitle(entry.path.display().to_string())
                         .activatable(true)
                         .build();
+                    row.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
                     row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
                     row.connect_activated(clone!(
                         #[weak]
