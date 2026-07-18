@@ -107,6 +107,9 @@ pub fn present(win: &crate::window::Window) {
         }
     ));
 
+    let flag = cancel_flag.clone();
+    dialog.connect_closed(move |_| flag.store(true, Ordering::Relaxed));
+
     dialog.present(Some(win));
 }
 
