@@ -1,17 +1,23 @@
-use gtk::{gdk, glib, graphene};
+use gtk::{gdk, glib, graphene, gsk};
 use gtk4 as gtk;
 use libadwaita as adw;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
+use brush_render::camera::Camera;
 use glib::clone;
 use og_train::{SplatView, Splats};
+use og_viewer::selection::ScreenShape;
 use og_viewer::{CameraRig, FrustumLines, PointVertex, RgbaFrame, SceneInput, Viewer};
+
+use crate::splat_editor::SelectMode;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+type ShapeCapturedCb = Box<dyn Fn(ScreenShape, Camera, glam::Vec2, SelectMode)>;
 
 const RENDER_INTERVAL: Duration = Duration::from_millis(33);
 const ORBIT_SPEED: f32 = 0.008;
@@ -62,6 +68,10 @@ mod imp {
         pub last_size: Cell<(i32, i32)>,
         pub pressed_keys: RefCell<HashSet<char>>,
         pub status_page: RefCell<Option<adw::StatusPage>>,
+        pub active_tool: Cell<Option<super::CleanupTool>>,
+        pub tool_points: RefCell<Vec<(f64, f64)>>,
+        pub edited_splats: RefCell<Option<Box<Splats>>>,
+        pub shape_captured: RefCell<Option<ShapeCapturedCb>>,
     }
 
     #[glib::object_subclass]
@@ -115,6 +125,54 @@ mod imp {
             }
             if let Some(texture) = self.texture.borrow().as_ref() {
                 snapshot.append_texture(texture, &bounds);
+            }
+            let points = self.tool_points.borrow();
+            if let (Some(tool), true) = (self.active_tool.get(), points.len() >= 2) {
+                let first = points[0];
+                let last = *points.last().expect("len checked");
+                let builder = gsk::PathBuilder::new();
+                match tool {
+                    super::CleanupTool::Rect => {
+                        let rect = graphene::Rect::new(
+                            first.0.min(last.0) as f32,
+                            first.1.min(last.1) as f32,
+                            (last.0 - first.0).abs() as f32,
+                            (last.1 - first.1).abs() as f32,
+                        );
+                        builder.add_rect(&rect);
+                    }
+                    super::CleanupTool::Ellipse => {
+                        let center = graphene::Point::new(
+                            ((first.0 + last.0) / 2.0) as f32,
+                            ((first.1 + last.1) / 2.0) as f32,
+                        );
+                        let (rx, ry) = (
+                            ((last.0 - first.0) / 2.0).abs() as f32,
+                            ((last.1 - first.1) / 2.0).abs() as f32,
+                        );
+                        add_ellipse(&builder, center, rx, ry);
+                    }
+                    super::CleanupTool::Lasso => {
+                        builder.move_to(first.0 as f32, first.1 as f32);
+                        for p in points.iter().skip(1) {
+                            builder.line_to(p.0 as f32, p.1 as f32);
+                        }
+                        builder.close();
+                    }
+                    super::CleanupTool::Brush => {
+                        builder.move_to(first.0 as f32, first.1 as f32);
+                        for p in points.iter().skip(1) {
+                            builder.line_to(p.0 as f32, p.1 as f32);
+                        }
+                        builder.add_circle(
+                            &graphene::Point::new(last.0 as f32, last.1 as f32),
+                            super::Viewport::BRUSH_RADIUS as f32,
+                        );
+                    }
+                }
+                let path = builder.to_path();
+                let stroke = gsk::Stroke::new(1.5);
+                snapshot.append_stroke(&path, &stroke, &gdk::RGBA::new(1.0, 1.0, 1.0, 0.9));
             }
             self.parent_snapshot(snapshot);
         }
@@ -258,7 +316,8 @@ mod imp {
                 self.needs_render.set(true);
             }
 
-            let live_view = self.splat_view.borrow().is_some();
+            let live_view =
+                self.splat_view.borrow().is_some() && self.edited_splats.borrow().is_none();
             if !(self.needs_render.get() || live_view) || self.in_flight.get() {
                 return;
             }
@@ -275,10 +334,16 @@ mod imp {
                 .show_splats
                 .get()
                 .then(|| {
-                    self.splat_view
+                    self.edited_splats
                         .borrow()
-                        .as_ref()
-                        .and_then(|view| view.latest())
+                        .as_deref()
+                        .cloned()
+                        .or_else(|| {
+                            self.splat_view
+                                .borrow()
+                                .as_ref()
+                                .and_then(|view| view.latest())
+                        })
                         .or_else(|| self.debug_splats.borrow().as_deref().cloned())
                 })
                 .flatten();
@@ -323,6 +388,14 @@ mod imp {
 
             let orbit = drag_gesture(obj.as_ref(), gdk::BUTTON_PRIMARY, |obj, gesture, dx, dy| {
                 let imp = obj.imp();
+                if imp.active_tool.get().is_some() {
+                    if let Some((sx, sy)) = gesture.start_point() {
+                        let (ox, oy) = gesture.offset().unwrap_or((0.0, 0.0));
+                        imp.tool_points.borrow_mut().push((sx + ox, sy + oy));
+                        obj.queue_draw();
+                    }
+                    return;
+                }
                 let shift = gesture
                     .current_event_state()
                     .contains(gdk::ModifierType::SHIFT_MASK);
@@ -335,6 +408,39 @@ mod imp {
                     imp.needs_render.set(true);
                 }
             });
+            orbit.connect_drag_end(clone!(
+                #[weak]
+                obj,
+                move |gesture, _, _| {
+                    let imp = obj.imp();
+                    let Some(tool) = imp.active_tool.get() else {
+                        return;
+                    };
+                    let points = std::mem::take(&mut *imp.tool_points.borrow_mut());
+                    obj.queue_draw();
+                    let Some(shape) = shape_from_points(tool, &points) else {
+                        return;
+                    };
+                    let state = gesture.current_event_state();
+                    let mode = if state.contains(gdk::ModifierType::SHIFT_MASK) {
+                        SelectMode::Add
+                    } else if state.contains(gdk::ModifierType::CONTROL_MASK) {
+                        SelectMode::Subtract
+                    } else {
+                        SelectMode::Replace
+                    };
+                    let scale = (obj.scale_factor() as f32).max(1.0);
+                    let (w, h) = (obj.width() as f32 * scale, obj.height() as f32 * scale);
+                    if w <= 0.0 || h <= 0.0 {
+                        return;
+                    }
+                    let cam = imp.rig.get().to_camera(w / h);
+                    let viewport_px = glam::Vec2::new(w, h);
+                    if let Some(cb) = imp.shape_captured.borrow().as_ref() {
+                        cb(scale_shape(shape, scale), cam, viewport_px, mode);
+                    }
+                }
+            ));
             obj.add_controller(orbit);
 
             for button in [gdk::BUTTON_SECONDARY, gdk::BUTTON_MIDDLE] {
@@ -432,11 +538,77 @@ fn drag_gesture(
     drag
 }
 
+fn shape_from_points(tool: CleanupTool, points: &[(f64, f64)]) -> Option<ScreenShape> {
+    let pts: Vec<glam::Vec2> = points
+        .iter()
+        .map(|(x, y)| glam::Vec2::new(*x as f32, *y as f32))
+        .collect();
+    let (first, last) = (*pts.first()?, *pts.last()?);
+    let shape = match tool {
+        CleanupTool::Rect => ScreenShape::Rect {
+            min: first.min(last),
+            max: first.max(last),
+        },
+        CleanupTool::Ellipse => ScreenShape::Ellipse {
+            center: (first + last) / 2.0,
+            radii: ((last - first) / 2.0).abs(),
+        },
+        CleanupTool::Lasso => {
+            if pts.len() < 3 {
+                return None;
+            }
+            ScreenShape::Lasso(pts)
+        }
+        CleanupTool::Brush => ScreenShape::Brush {
+            stroke: pts,
+            radius: Viewport::BRUSH_RADIUS as f32,
+        },
+    };
+    Some(shape)
+}
+
+fn scale_shape(shape: ScreenShape, k: f32) -> ScreenShape {
+    match shape {
+        ScreenShape::Rect { min, max } => ScreenShape::Rect {
+            min: min * k,
+            max: max * k,
+        },
+        ScreenShape::Ellipse { center, radii } => ScreenShape::Ellipse {
+            center: center * k,
+            radii: radii * k,
+        },
+        ScreenShape::Lasso(pts) => ScreenShape::Lasso(pts.into_iter().map(|p| p * k).collect()),
+        ScreenShape::Brush { stroke, radius } => ScreenShape::Brush {
+            stroke: stroke.into_iter().map(|p| p * k).collect(),
+            radius: radius * k,
+        },
+    }
+}
+
+fn add_ellipse(builder: &gsk::PathBuilder, c: graphene::Point, rx: f32, ry: f32) {
+    const K: f32 = 0.552_284_8;
+    let (x, y) = (c.x(), c.y());
+    builder.move_to(x + rx, y);
+    builder.cubic_to(x + rx, y + K * ry, x + K * rx, y + ry, x, y + ry);
+    builder.cubic_to(x - K * rx, y + ry, x - rx, y + K * ry, x - rx, y);
+    builder.cubic_to(x - rx, y - K * ry, x - K * rx, y - ry, x, y - ry);
+    builder.cubic_to(x + K * rx, y - ry, x + rx, y - K * ry, x + rx, y);
+    builder.close();
+}
+
 fn fly_key(keyval: gdk::Key) -> Option<char> {
     match keyval.to_lower().to_unicode() {
         Some(c @ ('w' | 'a' | 's' | 'd' | 'q' | 'e')) => Some(c),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CleanupTool {
+    Rect,
+    Ellipse,
+    Lasso,
+    Brush,
 }
 
 glib::wrapper! {
@@ -446,8 +618,32 @@ glib::wrapper! {
 }
 
 impl Viewport {
+    pub const BRUSH_RADIUS: f64 = 30.0;
+
     pub fn new() -> Self {
         glib::Object::new()
+    }
+
+    pub fn set_active_tool(&self, tool: Option<CleanupTool>) {
+        self.imp().active_tool.set(tool);
+        self.imp().tool_points.borrow_mut().clear();
+        self.queue_draw();
+    }
+
+    pub fn active_tool(&self) -> Option<CleanupTool> {
+        self.imp().active_tool.get()
+    }
+
+    pub fn connect_shape_captured(
+        &self,
+        f: impl Fn(ScreenShape, Camera, glam::Vec2, SelectMode) + 'static,
+    ) {
+        *self.imp().shape_captured.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_edited_splats(&self, splats: Option<Splats>) {
+        *self.imp().edited_splats.borrow_mut() = splats.map(Box::new);
+        self.imp().needs_render.set(true);
     }
 
     pub fn set_scene_overlay(&self, points: Vec<PointVertex>, frusta: Vec<FrustumLines>) {
