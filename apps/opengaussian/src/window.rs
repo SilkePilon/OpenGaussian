@@ -364,7 +364,8 @@ impl Window {
             }
             match result {
                 Ok(scene) => {
-                    win.viewport().set_scene_up(scene.up);
+                    win.viewport()
+                        .frame_scene(scene.up, scene.center, scene.extent);
                     win.viewport().set_scene_overlay(scene.points, scene.frusta);
                 }
                 Err(e) => {

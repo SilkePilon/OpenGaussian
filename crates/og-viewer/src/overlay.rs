@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use glam::{Affine3A, Mat4, Quat, Vec3};
+use glam::{Affine3A, Mat3, Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt as _;
 
 /// One colored point of the sparse-cloud overlay. `repr(C)` and Pod so slices
@@ -83,10 +83,149 @@ fn find_model_file(dir: &Path, stem: &str) -> anyhow::Result<(PathBuf, bool)> {
 pub struct SparseScene {
     pub points: Vec<PointVertex>,
     pub frusta: Vec<FrustumLines>,
-    /// Estimated world up axis: the mean of the registered cameras' up
-    /// vectors (COLMAP camera local `-Y`). Falls back to `-Y` — the typical
-    /// COLMAP world orientation — when no pose yields a usable estimate.
+    /// Estimated world up axis (zipnerf-style PCA over the camera centers,
+    /// see [`estimate_up`]) — the app's single orientation source for both
+    /// the overlay and the training view. Falls back to the mean camera
+    /// up, then to `-Y` (the typical COLMAP world orientation).
     pub up: Vec3,
+    /// A good orbit target: the per-axis median of the sparse points
+    /// (robust against COLMAP outlier points), or the camera centroid when
+    /// there are no points.
+    pub center: Vec3,
+    /// A good orbit distance: the camera-position bounding-box diagonal
+    /// (floored to keep degenerate scenes usable).
+    pub extent: f32,
+}
+
+/// Eigen-decomposition of a symmetric 3x3 matrix, eigenvalues descending
+/// with matching unit eigenvectors. Eigenvalues via Smith's trigonometric
+/// closed form; eigenvectors via the cross-product-of-rows method (Eberly,
+/// "A Robust Eigensolver for 3x3 Symmetric Matrices"), which stays exact
+/// for axis-aligned matrices where naive back-substitution degenerates.
+fn symmetric_eigen3(a: Mat3) -> [(f32, Vec3); 3] {
+    let diag = Vec3::new(a.col(0).x, a.col(1).y, a.col(2).z);
+    let off = Vec3::new(a.col(1).x, a.col(2).x, a.col(2).y); // a01, a02, a12
+    let p1 = off.length_squared();
+    let scale = diag.abs().max_element().max(off.abs().max_element());
+
+    // (Near-)diagonal: the eigenpairs are the diagonal entries and axes.
+    let mut pairs: [(f32, Vec3); 3] = if p1 <= (scale * 1e-6).powi(2) {
+        [(diag.x, Vec3::X), (diag.y, Vec3::Y), (diag.z, Vec3::Z)]
+    } else {
+        let q = (diag.x + diag.y + diag.z) / 3.0;
+        let p2 = (diag - Vec3::splat(q)).length_squared() + 2.0 * p1;
+        let p = (p2 / 6.0).sqrt();
+        let b = (a - Mat3::from_diagonal(Vec3::splat(q))).mul_scalar(1.0 / p);
+        let r = (b.determinant() / 2.0).clamp(-1.0, 1.0);
+        let phi = r.acos() / 3.0;
+        let l0 = q + 2.0 * p * phi.cos();
+        let l2 = q + 2.0 * p * (phi + 2.0 * std::f32::consts::FRAC_PI_3 * 2.0).cos();
+        let l1 = 3.0 * q - l0 - l2;
+
+        // Eigenvector for λ: the largest cross product of two rows of
+        // (A - λI) is orthogonal to both, i.e. spans the null space.
+        let eigenvector = |l: f32| -> Vec3 {
+            let m = a - Mat3::from_diagonal(Vec3::splat(l));
+            let rows = [
+                Vec3::new(m.col(0).x, m.col(1).x, m.col(2).x),
+                Vec3::new(m.col(0).y, m.col(1).y, m.col(2).y),
+                Vec3::new(m.col(0).z, m.col(1).z, m.col(2).z),
+            ];
+            let crosses = [
+                rows[0].cross(rows[1]),
+                rows[0].cross(rows[2]),
+                rows[1].cross(rows[2]),
+            ];
+            crosses
+                .into_iter()
+                .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+                .expect("three candidates")
+                .normalize_or_zero()
+        };
+        [
+            (l0, eigenvector(l0)),
+            (l1, eigenvector(l1)),
+            (l2, eigenvector(l2)),
+        ]
+    };
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    // Repair degenerate vectors (repeated eigenvalues): complete an
+    // orthonormal frame from the well-defined ones.
+    for i in 0..3 {
+        if pairs[i].1.length_squared() < 0.5 {
+            let (a, b) = (pairs[(i + 1) % 3].1, pairs[(i + 2) % 3].1);
+            pairs[i].1 = if a.cross(b).length_squared() > 0.5 {
+                a.cross(b).normalize()
+            } else {
+                a.any_orthonormal_vector()
+            };
+        }
+    }
+    pairs
+}
+
+/// Estimate the scene's world up axis from cam-to-world poses.
+///
+/// Follows brush-dataset's `Dataset::estimate_up` (itself based on
+/// zipnerf's `transform_poses_pca`): PCA of the camera centers, smallest
+/// principal component as the up candidate, sign fixed so the cameras'
+/// image-down axes agree — but with a numerically robust eigensolver
+/// (brush's Gaussian-elimination one assumes the eigenvector has a `z`
+/// component and returns garbage for axis-aligned scenes). Returns `None`
+/// when the estimate degenerates (too few/collinear cameras).
+fn estimate_up(poses: &[(Vec3, Quat)]) -> Option<Vec3> {
+    if poses.len() < 2 {
+        return None;
+    }
+    let mean_t = poses.iter().map(|(t, _)| *t).sum::<Vec3>() / poses.len() as f32;
+
+    // 3x3 covariance of the camera centers.
+    let cov = poses
+        .iter()
+        .map(|(t, _)| *t - mean_t)
+        .fold(Mat3::ZERO, |acc, p| {
+            acc + Mat3::from_cols(p * p.x, p * p.y, p * p.z).transpose()
+        });
+    let [(_, e0), (_, e1), (_, e2)] = symmetric_eigen3(cov);
+    let mut rot = Mat3::from_cols(e0, e1, e2).transpose();
+    if rot.determinant() < 0.0 {
+        rot = Mat3::from_diagonal(Vec3::new(1.0, 1.0, -1.0)).mul_mat3(&rot);
+    }
+
+    let mut transform = Mat4::from_cols(
+        rot.col(0).extend(0.0),
+        rot.col(1).extend(0.0),
+        rot.col(2).extend(0.0),
+        rot.mul_vec3(-mean_t).extend(1.0),
+    );
+
+    let mut y_axis_z = 0.0;
+    for (pos, quat) in poses {
+        let c2w = Mat4::from_rotation_translation(*quat, *pos);
+        y_axis_z += transform.mul_mat4(&c2w).col(1).z;
+    }
+    // Flip the frame if the cameras' image-down axes ended up negative.
+    if y_axis_z < 0.0 {
+        transform = Mat4::from_scale(Vec3::new(1.0, -1.0, -1.0)).mul_mat4(&transform);
+    }
+
+    // The flip put the cameras' image-down axes on aligned +Z, so world up
+    // (in original coordinates) is the aligned frame's -Z row. (brush's
+    // port negates only the x/y components here — a sign bug that flips
+    // scenes whose up has a dominant z component.)
+    let up = -Vec3::new(transform.col(0).z, transform.col(1).z, transform.col(2).z);
+    let up = up.normalize_or_zero();
+    (up != Vec3::ZERO && up.is_finite()).then_some(up)
+}
+
+/// Per-axis median of `values` (mutates order). Robust scene center.
+fn median_point(mut xs: Vec<f32>, mut ys: Vec<f32>, mut zs: Vec<f32>) -> Vec3 {
+    let mid = |v: &mut Vec<f32>| {
+        let m = v.len() / 2;
+        *v.select_nth_unstable_by(m, |a, b| a.total_cmp(b)).1
+    };
+    Vec3::new(mid(&mut xs), mid(&mut ys), mid(&mut zs))
 }
 
 /// Load a COLMAP sparse model directory (`sparse/0`, binary or text) into
@@ -149,22 +288,56 @@ pub fn load_sparse(sparse0: &Path) -> anyhow::Result<SparseScene> {
         0.3
     };
 
-    // Scene up estimate: mean of the cameras' world-space up vectors
-    // (camera local +Y is image-down in the COLMAP/brush convention).
-    let up_sum: Vec3 = poses.iter().map(|(_, rot, _, _)| *rot * Vec3::NEG_Y).sum();
-    let up = up_sum.normalize_or_zero();
-    let up = if up == Vec3::ZERO { Vec3::NEG_Y } else { up };
+    // Scene up: brush's PCA estimate, with the mean camera up (camera
+    // local +Y is image-down in the COLMAP/brush convention) and finally
+    // -Y as fallbacks for degenerate pose sets.
+    let pose_frames: Vec<(Vec3, Quat)> =
+        poses.iter().map(|(pos, rot, _, _)| (*pos, *rot)).collect();
+    let up = estimate_up(&pose_frames).unwrap_or_else(|| {
+        let mean: Vec3 = poses.iter().map(|(_, rot, _, _)| *rot * Vec3::NEG_Y).sum();
+        let mean = mean.normalize_or_zero();
+        if mean == Vec3::ZERO {
+            Vec3::NEG_Y
+        } else {
+            mean
+        }
+    });
+
+    // Orbit framing: point-cloud median as the target (robust against
+    // COLMAP outlier points), camera bbox diagonal as the distance.
+    let center = if points.is_empty() {
+        pose_frames.iter().map(|(t, _)| *t).sum::<Vec3>() / (pose_frames.len().max(1) as f32)
+    } else {
+        median_point(
+            points.iter().map(|p| p.pos[0]).collect(),
+            points.iter().map(|p| p.pos[1]).collect(),
+            points.iter().map(|p| p.pos[2]).collect(),
+        )
+    };
+    let extent = if poses.len() >= 2 {
+        let min = poses.iter().fold(Vec3::MAX, |m, p| m.min(p.0));
+        let max = poses.iter().fold(Vec3::MIN, |m, p| m.max(p.0));
+        (max - min).length().max(0.5)
+    } else {
+        5.0
+    };
 
     let frusta = poses
         .into_iter()
         .map(|(pos, rot, fov_x, fov_y)| frustum_lines(pos, rot, fov_x, fov_y, scale))
         .collect();
 
-    Ok(SparseScene { points, frusta, up })
+    Ok(SparseScene {
+        points,
+        frusta,
+        up,
+        center,
+        extent,
+    })
 }
 
-/// Frusta are drawn in a fixed accent color.
-const FRUSTUM_COLOR: [f32; 3] = [1.0, 0.8, 0.1];
+/// Frusta are drawn in white.
+const FRUSTUM_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
 
 /// wgpu pipelines for the overlay: 1px points (`PointList`) and frustum
 /// wireframes (`LineList`), sharing one shader and a `view_proj` uniform.
@@ -404,6 +577,80 @@ mod tests {
         let corner = Vec3::from(frusta[0].verts[1]);
         let d = corner - apex;
         assert!((d.x.abs() - d.z.abs()).abs() < EPS, "corner offset {d}");
+    }
+
+    /// Cameras on an elliptical ring (distinct principal components — a
+    /// perfect circle makes the top-two eigenvalues equal and the solver
+    /// degenerate), level with the world `up` plane, all looking at the
+    /// origin with image-down = `-up`.
+    fn ring_poses(up: Vec3) -> Vec<(Vec3, Quat)> {
+        let frame = Quat::from_rotation_arc(Vec3::NEG_Y, up);
+        (0..12)
+            .map(|i| {
+                let theta = i as f32 / 12.0 * std::f32::consts::TAU;
+                // Elliptical with slight height jitter: exact zeros in the
+                // covariance trip the closed-form eigen solver, and real
+                // captures never produce them.
+                let pos = frame
+                    * Vec3::new(
+                        3.0 * theta.cos(),
+                        0.02 * (2.0 * theta + 0.3).sin(),
+                        1.7 * theta.sin(),
+                    );
+                let forward = (-pos).normalize();
+                let down = -up; // image-down = opposite the scene up
+                let right = down.cross(forward).normalize();
+                let rot = Quat::from_mat3(&Mat3::from_cols(right, down, forward)).normalize();
+                (pos, rot)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn estimate_up_recovers_ring_scene_orientation() {
+        let tilted = Vec3::new(0.3, -0.9, 0.3).normalize();
+        for expected in [Vec3::NEG_Y, Vec3::Y, Vec3::Z, Vec3::NEG_Z, Vec3::X, tilted] {
+            let up = estimate_up(&ring_poses(expected)).expect("estimate");
+            assert!(
+                up.distance(expected) < 1e-2,
+                "up = {up}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn symmetric_eigen3_handles_diagonal_and_dense_matrices() {
+        // Axis-aligned (the case brush's solver mishandles).
+        let pairs = symmetric_eigen3(Mat3::from_diagonal(Vec3::new(54.0, 0.0024, 17.34)));
+        assert!((pairs[0].0 - 54.0).abs() < 1e-3);
+        assert!(pairs[0].1.abs().distance(Vec3::X) < 1e-3, "{}", pairs[0].1);
+        assert!(pairs[2].1.abs().distance(Vec3::Y) < 1e-3, "{}", pairs[2].1);
+
+        // Dense: rotate a known diagonal and check invariants A v = λ v.
+        let q = Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0).normalize(), 0.8);
+        let r = Mat3::from_quat(q);
+        let a = r * Mat3::from_diagonal(Vec3::new(9.0, 4.0, 1.0)) * r.transpose();
+        for (l, v) in symmetric_eigen3(a) {
+            assert!((a * v - l * v).length() < 1e-3, "λ={l} v={v}");
+            assert!((v.length() - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn estimate_up_degenerates_gracefully() {
+        assert_eq!(estimate_up(&[]), None);
+        assert_eq!(estimate_up(&[(Vec3::ZERO, Quat::IDENTITY)]), None);
+    }
+
+    #[test]
+    fn median_point_resists_outliers() {
+        let m = median_point(
+            vec![1.0, 2.0, 3.0, 1000.0],
+            vec![5.0, 6.0, 7.0, -999.0],
+            vec![0.0, 0.0, 0.0, 0.0],
+        );
+        // Upper median of 4 values; the outlier never wins.
+        assert_eq!(m, Vec3::new(3.0, 6.0, 0.0));
     }
 
     #[test]

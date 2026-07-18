@@ -533,16 +533,20 @@ impl Viewport {
         imp.needs_render.set(true);
     }
 
-    /// Orient the camera rig to the scene's world up axis (COLMAP/brush
-    /// worlds are rarely `+Y`-up — without this the view is upside down).
-    pub fn set_scene_up(&self, up: glam::Vec3) {
+    /// Frame a newly loaded scene: orient the rig to its up axis and orbit
+    /// its center from a distance that fits the camera cloud.
+    pub fn frame_scene(&self, up: glam::Vec3, center: glam::Vec3, extent: f32) {
         let imp = self.imp();
         let mut rig = imp.rig.get();
         rig.set_up(up);
-        if rig != imp.rig.get() {
-            imp.rig.set(rig);
-            imp.needs_render.set(true);
+        if center.is_finite() {
+            rig.target = center;
         }
+        if extent.is_finite() {
+            rig.distance = extent.max(0.1);
+        }
+        imp.rig.set(rig);
+        imp.needs_render.set(true);
     }
 
     /// Show or hide the sparse-point overlay layer.
