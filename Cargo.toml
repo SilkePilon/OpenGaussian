@@ -82,3 +82,21 @@ wgpu-core  = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a73
 wgpu-hal   = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
 wgpu-types = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
 naga       = { git = "https://github.com/ArthurBrussee/wgpu", rev = "49686ba1a731bf7f40c5535db12b6bdd66a19f67" }
+
+# burn = brush's locked rev da67c93 + cherry-pick of upstream #5134
+# ("fix(fusion): don't fuse single-use view ops"). A single-use fused view op
+# breaks vectorization in the elemwise fuser and panics kernel expansion with
+# "Cast element count must match if input is not scalar" once training crosses
+# ~1.5M splats. #5134 landed on burn main after our pin, but main also gained
+# the burn::record refactor (#5083) that brush's lpips crate no longer
+# compiles against — so the fix is cherry-picked onto da67c93 in a fork
+# instead of bumping the pin. Drop this table when brush moves to a burn rev
+# that already contains #5134. Patches every burn crate named as a direct
+# dependency (by brush or us) so the graph stays on one burn tree.
+[patch."https://github.com/tracel-ai/burn"]
+burn        = { git = "https://github.com/SilkePilon/burn", rev = "9a7b8e5bae105533ec43e7f7f809eb07dbd14436" }
+burn-wgpu   = { git = "https://github.com/SilkePilon/burn", rev = "9a7b8e5bae105533ec43e7f7f809eb07dbd14436" }
+burn-cubecl = { git = "https://github.com/SilkePilon/burn", rev = "9a7b8e5bae105533ec43e7f7f809eb07dbd14436" }
+burn-fusion = { git = "https://github.com/SilkePilon/burn", rev = "9a7b8e5bae105533ec43e7f7f809eb07dbd14436" }
+burn-ir     = { git = "https://github.com/SilkePilon/burn", rev = "9a7b8e5bae105533ec43e7f7f809eb07dbd14436" }
+burn-store  = { git = "https://github.com/SilkePilon/burn", rev = "9a7b8e5bae105533ec43e7f7f809eb07dbd14436" }
