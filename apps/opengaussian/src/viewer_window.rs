@@ -80,11 +80,8 @@ pub fn present(win: &crate::window::Window) {
         return;
     }
 
-    let title = match win.project() {
-        Some(p) => format!("3D View — {}", p.borrow().meta.name),
-        None => "3D View".to_string(),
-    };
     let header = adw::HeaderBar::new();
+    header.set_show_title(false);
 
     let viewport = win.viewport();
     header.pack_start(&layer_toggle(
@@ -244,7 +241,7 @@ pub fn present(win: &crate::window::Window) {
     toolbar.set_content(Some(&win.viewport()));
 
     let window = adw::Window::builder()
-        .title(&title)
+        .title("3D View")
         .default_width(960)
         .default_height(640)
         .content(&toolbar)
