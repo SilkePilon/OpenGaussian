@@ -93,8 +93,6 @@ mod imp {
         pub chart: MetricsChart,
         pub pause_btn: gtk::Button,
         pub stop_btn: gtk::Button,
-        /// Opens the live splat preview in the pop-out viewer window.
-        pub view_btn: gtk::Button,
         pub failed_page: adw::StatusPage,
         pub running: Cell<bool>,
         pub paused: Cell<bool>,
@@ -245,16 +243,6 @@ mod imp {
             controls.set_halign(gtk::Align::Center);
             controls.append(&self.pause_btn);
             controls.append(&self.stop_btn);
-
-            self.view_btn.set_child(Some(
-                &adw::ButtonContent::builder()
-                    .icon_name("view-reveal-symbolic")
-                    .label("Open 3D View")
-                    .build(),
-            ));
-            self.view_btn.add_css_class("pill");
-            self.view_btn.set_action_name(Some("win.open-3d-view"));
-            controls.append(&self.view_btn);
 
             let running_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
             running_box.append(&self.status_label);

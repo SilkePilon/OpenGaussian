@@ -88,9 +88,6 @@ mod imp {
         pub state_stack: gtk::Stack,
         pub matcher_row: adw::ComboRow,
         pub run_btn: gtk::Button,
-        /// Shows the sparse cloud + frusta in the pop-out; visible once SfM
-        /// has completed.
-        pub view_btn: gtk::Button,
         /// "Recovering camera poses…" (or "Cancelling…") over the checklist.
         pub running_title: gtk::Label,
         /// One checklist row per [`PHASES`] entry.
@@ -162,18 +159,6 @@ mod imp {
             ready_box.append(&blurb);
             ready_box.append(&list);
             ready_box.append(&self.run_btn);
-
-            self.view_btn.set_child(Some(
-                &adw::ButtonContent::builder()
-                    .icon_name("view-reveal-symbolic")
-                    .label("Open 3D View")
-                    .build(),
-            ));
-            self.view_btn.add_css_class("pill");
-            self.view_btn.set_halign(gtk::Align::Center);
-            self.view_btn.set_action_name(Some("win.open-3d-view"));
-            self.view_btn.set_visible(false);
-            ready_box.append(&self.view_btn);
 
             let ready_clamp = adw::Clamp::builder()
                 .maximum_size(480)
@@ -388,12 +373,6 @@ impl PosesPanel {
             Ok(_) => imp.state_stack.set_visible_child_name("ready"),
             Err(_) => imp.state_stack.set_visible_child_name("missing"),
         }
-        // The pop-out viewer only has content once a sparse model exists.
-        let sfm_done = self
-            .window()
-            .and_then(|w| w.project())
-            .is_some_and(|p| p.borrow().meta.sfm.done);
-        imp.view_btn.set_visible(sfm_done);
     }
 
     fn show_success_banner(&self, registered: u32, total: u32) {
@@ -656,7 +635,6 @@ impl PosesPanel {
                 }
                 win.refresh_stage_statuses(); // Poses Done, Train unlocks.
                 win.refresh_scene_overlay();
-                imp.view_btn.set_visible(true);
                 self.show_success_banner(registered, total);
                 imp.state_stack.set_visible_child_name("ready");
                 win.show_toast("Pose recovery finished");

@@ -69,31 +69,20 @@ mod imp {
             for (i, (stage, panel)) in stages.iter().zip(&panels).enumerate() {
                 let header = adw::HeaderBar::new();
                 header.set_title_widget(Some(&adw::WindowTitle::new(&stage.to_string(), "")));
+                // End-area order, left to right: 3D view, Next, debug menu
+                // (pack_end packs toward the right edge, so pack in reverse).
                 #[cfg(debug_assertions)]
                 header.pack_end(&obj.debug_menu_button());
-
-                let toolbar = adw::ToolbarView::new();
-                toolbar.add_top_bar(&header);
-                // Step pills under the header: position + completion at a
-                // glance (replaces the "Step N of M" subtitle).
-                let indicator = crate::step_indicator::StepIndicator::new(*stage);
-                toolbar.add_top_bar(&indicator);
-                indicators.push(indicator);
-                toolbar.set_content(Some(panel));
 
                 let next_btn = stages.get(i + 1).map(|next_stage| {
                     let btn = gtk::Button::new();
                     btn.set_child(Some(
                         &adw::ButtonContent::builder()
                             .icon_name("go-next-symbolic")
-                            .label(format!("Continue to {next_stage}"))
+                            .label("Next")
                             .build(),
                     ));
                     btn.add_css_class("suggested-action");
-                    btn.add_css_class("pill");
-                    btn.set_halign(gtk::Align::Center);
-                    btn.set_margin_top(12);
-                    btn.set_margin_bottom(12);
                     btn.set_sensitive(false);
                     let next_stage = *next_stage;
                     btn.connect_clicked(clone!(
@@ -104,10 +93,27 @@ mod imp {
                             obj.imp().nav_view.push(&pages[stage_index(next_stage)]);
                         }
                     ));
-                    toolbar.add_bottom_bar(&btn);
+                    header.pack_end(&btn);
                     btn
                 });
                 next_btns.push(next_btn);
+
+                // One shared 3D-view opener per page, icon-only (the pop-out
+                // follows the current step; nothing loaded shows an empty
+                // scene).
+                let view_btn = gtk::Button::from_icon_name("view-reveal-symbolic");
+                view_btn.set_tooltip_text(Some("Open 3D View"));
+                view_btn.set_action_name(Some("win.open-3d-view"));
+                header.pack_end(&view_btn);
+
+                let toolbar = adw::ToolbarView::new();
+                toolbar.add_top_bar(&header);
+                // Step pills under the header: position + completion at a
+                // glance (replaces the "Step N of M" subtitle).
+                let indicator = crate::step_indicator::StepIndicator::new(*stage);
+                toolbar.add_top_bar(&indicator);
+                indicators.push(indicator);
+                toolbar.set_content(Some(panel));
 
                 let page = adw::NavigationPage::builder()
                     .title(stage.to_string())
@@ -239,8 +245,11 @@ impl Window {
             return; // Last stage has no Next button.
         };
         btn.set_sensitive(done);
+        let continue_to = Stage::all()
+            .get(stage_index(stage) + 1)
+            .map(|next| format!("Continue to {next}"));
         btn.set_tooltip_text(match status {
-            StageStatus::Done => None,
+            StageStatus::Done => continue_to.as_deref(),
             StageStatus::Running => Some("Waiting for this step to finish"),
             _ => Some("Complete this step first"),
         });
