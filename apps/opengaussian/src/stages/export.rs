@@ -298,6 +298,7 @@ impl ExportPanel {
             .borrow()
             .as_ref()
             .map(og_train::TrainSession::splats);
+        let edited = win.cleanup_export_splats();
 
         let imp = self.imp();
         imp.exporting.set(true);
@@ -309,7 +310,7 @@ impl ExportPanel {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
         let job_path = path.clone();
         crate::runtime().spawn(async move {
-            let _ = tx.send(run_export(format, view, checkpoints_dir, job_path).await);
+            let _ = tx.send(run_export(format, view, edited, checkpoints_dir, job_path).await);
         });
 
         let weak = self.downgrade();
@@ -378,6 +379,7 @@ impl ExportPanel {
 async fn run_export(
     format: Format,
     view: Option<SplatView>,
+    edited: Option<og_train::Splats>,
     checkpoints_dir: PathBuf,
     path: PathBuf,
 ) -> anyhow::Result<()> {
@@ -385,6 +387,9 @@ async fn run_export(
 
     let live = view.as_ref().is_some_and(|v| !v.is_empty());
     match format {
+        Format::Ply if edited.is_some() => {
+            og_train::export_ply_splats(edited.expect("checked above"), &path).await
+        }
         Format::Ply if live => {
             og_train::export_ply_from(view.as_ref().expect("live implies Some"), &path).await
         }
@@ -404,10 +409,15 @@ async fn run_export(
             Ok(())
         }
         Format::Spz => {
-            let view = view.context("SPZ export needs an in-session training run")?;
-            let raw = og_train::read_splats_from(&view)
-                .await
-                .context("no splats available to export yet")?;
+            let raw = match edited {
+                Some(splats) => og_train::read_splats(splats).await?,
+                None => {
+                    let view = view.context("SPZ export needs an in-session training run")?;
+                    og_train::read_splats_from(&view)
+                        .await
+                        .context("no splats available to export yet")?
+                }
+            };
             tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)

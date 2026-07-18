@@ -401,6 +401,7 @@ impl TrainPanel {
             .set_icon_name("media-playback-pause-symbolic");
         imp.pause_content.set_label("Pause");
         imp.state_stack.set_visible_child_name("running");
+        win.set_splats_editable(false);
         win.refresh_stage_statuses();
         win.set_stage_status(Stage::Train, &StageStatus::Running);
 
@@ -565,30 +566,71 @@ impl TrainPanel {
             return;
         }
         let Some(win) = self.window() else { return };
+        if imp.paused.get() {
+            let has_edits = win
+                .splat_editor()
+                .borrow()
+                .as_ref()
+                .is_some_and(|e| e.state.has_edits());
+            if has_edits {
+                self.confirm_resume(win);
+            } else {
+                self.resume_training();
+            }
+            return;
+        }
         let slot = win.train_session();
         let slot = slot.borrow();
         let Some(session) = slot.as_ref() else { return };
-        if imp.paused.get() {
-            session.resume();
-            imp.paused.set(false);
-            imp.span_started.set(Some(Instant::now()));
-            imp.pause_content
-                .set_icon_name("media-playback-pause-symbolic");
-            imp.pause_content.set_label("Pause");
-            imp.status_label.set_text("Training…");
-        } else {
-            session.pause();
-            imp.paused.set(true);
-            if let Some(started) = imp.span_started.take() {
-                imp.elapsed_base
-                    .set(imp.elapsed_base.get() + started.elapsed());
-            }
-            imp.samples.borrow_mut().clear();
-            imp.pause_content
-                .set_icon_name("media-playback-start-symbolic");
-            imp.pause_content.set_label("Resume");
-            imp.status_label.set_text("Paused");
+        session.pause();
+        imp.paused.set(true);
+        if let Some(started) = imp.span_started.take() {
+            imp.elapsed_base
+                .set(imp.elapsed_base.get() + started.elapsed());
         }
+        imp.samples.borrow_mut().clear();
+        imp.pause_content
+            .set_icon_name("media-playback-start-symbolic");
+        imp.pause_content.set_label("Resume");
+        imp.status_label.set_text("Paused");
+        win.set_splats_editable(true);
+    }
+
+    fn confirm_resume(&self, win: crate::window::Window) {
+        let alert = adw::AlertDialog::builder()
+            .heading("Discard Cleanup Edits?")
+            .body("Resuming training rebuilds the model and discards deleted splats.")
+            .close_response("cancel")
+            .default_response("cancel")
+            .build();
+        alert.add_responses(&[("cancel", "Cancel"), ("discard", "Resume and Discard")]);
+        alert.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        let panel = self.clone();
+        glib::spawn_future_local(async move {
+            if alert.choose_future(Some(&win)).await == "discard" {
+                win.discard_cleanup_session();
+                panel.resume_training();
+            }
+        });
+    }
+
+    fn resume_training(&self) {
+        let imp = self.imp();
+        if !imp.running.get() || !imp.paused.get() {
+            return;
+        }
+        let Some(win) = self.window() else { return };
+        let slot = win.train_session();
+        let slot = slot.borrow();
+        let Some(session) = slot.as_ref() else { return };
+        session.resume();
+        imp.paused.set(false);
+        imp.span_started.set(Some(Instant::now()));
+        imp.pause_content
+            .set_icon_name("media-playback-pause-symbolic");
+        imp.pause_content.set_label("Pause");
+        imp.status_label.set_text("Training…");
+        win.set_splats_editable(false);
     }
 
     fn confirm_stop(&self) {
@@ -621,6 +663,7 @@ impl TrainPanel {
         if let Some(session) = win.train_session().borrow().as_ref() {
             session.stop();
         }
+        win.set_splats_editable(false);
         if imp.last_iter.get() > 0 {
             self.persist_train_state(&win, "stopped");
         }
@@ -635,6 +678,7 @@ impl TrainPanel {
         imp.running.set(false);
         imp.paused.set(false);
         let Some(win) = self.window() else { return };
+        win.set_splats_editable(true);
         self.persist_train_state(&win, "final");
         win.refresh_stage_statuses();
         win.show_toast("Training finished");
@@ -649,6 +693,7 @@ impl TrainPanel {
             imp.oom_retried.set(true);
             let reduced = reduced_for_oom(&imp.run_settings.borrow());
             if let Some(win) = self.window() {
+                win.set_splats_editable(false);
                 win.show_toast("Ran out of GPU memory — retrying with reduced settings.");
             }
             imp.last_iter.set(0);
@@ -674,6 +719,7 @@ impl TrainPanel {
         imp.failed_page.set_description(Some(&msg));
         imp.state_stack.set_visible_child_name("failed");
         if let Some(win) = self.window() {
+            win.set_splats_editable(win.train_session().borrow().is_some());
             win.set_stage_status(Stage::Train, &StageStatus::Failed(msg));
             win.show_toast("Training failed");
         }
@@ -688,6 +734,7 @@ impl TrainPanel {
         imp.running.set(false);
         imp.paused.set(false);
         if let Some(win) = self.window() {
+            win.set_splats_editable(false);
             win.refresh_stage_statuses();
         }
         self.refresh_idle_state();
