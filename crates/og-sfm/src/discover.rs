@@ -9,6 +9,7 @@ const GLOMAP: &str = "glomap";
 pub fn find_binaries() -> Result<SfmBinaries, SfmError> {
     let ctx = DiscoveryContext {
         env_dir: std::env::var_os("OPENGAUSSIAN_SFM_DIR").map(PathBuf::from),
+        data_dir: crate::install::default_install_dir(),
         exe_dir: std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf)),
@@ -20,6 +21,7 @@ pub fn find_binaries() -> Result<SfmBinaries, SfmError> {
 
 struct DiscoveryContext {
     env_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     exe_dir: Option<PathBuf>,
     cwd: Option<PathBuf>,
     path_var: Option<OsString>,
@@ -38,6 +40,12 @@ fn find_in(ctx: &DiscoveryContext) -> Result<SfmBinaries, SfmError> {
                 );
                 SfmError::BinariesNotFound
             });
+    }
+
+    if let Some(dir) = &ctx.data_dir
+        && let Some(bins) = pair_in_dir(&dir.join("bin"))
+    {
+        return Ok(bins);
     }
 
     if let Some(exe_dir) = &ctx.exe_dir
@@ -98,6 +106,7 @@ mod tests {
     fn empty_ctx() -> DiscoveryContext {
         DiscoveryContext {
             env_dir: None,
+            data_dir: None,
             exe_dir: None,
             cwd: None,
             path_var: None,
@@ -174,6 +183,40 @@ mod tests {
             ..empty_ctx()
         };
         assert!(matches!(find_in(&ctx), Err(SfmError::BinariesNotFound)));
+    }
+
+    #[test]
+    fn data_dir_beats_vendor_tree() {
+        let data = tempfile::tempdir().unwrap();
+        let vendor = tempfile::tempdir().unwrap();
+        make_exec(&data.path().join("bin/colmap"));
+        make_exec(&data.path().join("bin/glomap"));
+        make_exec(&vendor.path().join("vendor/sfm/bin/colmap"));
+        make_exec(&vendor.path().join("vendor/sfm/bin/glomap"));
+        let ctx = DiscoveryContext {
+            data_dir: Some(data.path().to_path_buf()),
+            cwd: Some(vendor.path().to_path_buf()),
+            ..empty_ctx()
+        };
+        let bins = find_in(&ctx).unwrap();
+        assert_eq!(bins.colmap, data.path().join("bin/colmap"));
+    }
+
+    #[test]
+    fn env_dir_beats_data_dir() {
+        let env = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        make_exec(&env.path().join("bin/colmap"));
+        make_exec(&env.path().join("bin/glomap"));
+        make_exec(&data.path().join("bin/colmap"));
+        make_exec(&data.path().join("bin/glomap"));
+        let ctx = DiscoveryContext {
+            env_dir: Some(env.path().to_path_buf()),
+            data_dir: Some(data.path().to_path_buf()),
+            ..empty_ctx()
+        };
+        let bins = find_in(&ctx).unwrap();
+        assert_eq!(bins.colmap, env.path().join("bin/colmap"));
     }
 
     #[test]
