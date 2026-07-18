@@ -102,6 +102,25 @@ impl TrainSession {
 
 pub async fn export_ply_from(view: &SplatView, path: &Path) -> anyhow::Result<()> {
     let splats = view.latest().context("no splats available to export yet")?;
+    export_ply_splats(splats, path).await
+}
+
+pub async fn splat_means(splats: &Splats) -> anyhow::Result<Vec<glam::Vec3>> {
+    let transforms: Vec<f32> = splats
+        .transforms
+        .val()
+        .into_data_async()
+        .await
+        .map_err(|e| anyhow::anyhow!("fetching transforms from GPU: {e:?}"))?
+        .into_vec()
+        .map_err(|e| anyhow::anyhow!("converting transforms to f32: {e:?}"))?;
+    Ok(transforms
+        .chunks_exact(10)
+        .map(|t| glam::Vec3::new(t[0], t[1], t[2]))
+        .collect())
+}
+
+pub async fn export_ply_splats(splats: Splats, path: &Path) -> anyhow::Result<()> {
     let bytes = brush_serde::splat_to_ply(splats, None)
         .await
         .context("serializing splats to PLY")?;
@@ -118,7 +137,7 @@ pub async fn export_ply_from(view: &SplatView, path: &Path) -> anyhow::Result<()
 
 pub async fn read_splats_from(view: &SplatView) -> Option<RawSplats> {
     let splats = view.latest()?;
-    match read_raw_splats(splats).await {
+    match read_splats(splats).await {
         Ok(raw) => Some(raw),
         Err(error) => {
             tracing::warn!(%error, "splat readback failed");
@@ -134,7 +153,7 @@ impl Drop for TrainSession {
     }
 }
 
-async fn read_raw_splats(splats: Splats) -> anyhow::Result<RawSplats> {
+pub async fn read_splats(splats: Splats) -> anyhow::Result<RawSplats> {
     let splats = splats.bake_min_scale();
     let n = splats.num_splats() as usize;
     let sh_degree = splats.sh_degree();

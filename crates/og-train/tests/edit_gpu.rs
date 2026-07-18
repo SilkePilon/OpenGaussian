@@ -1,5 +1,16 @@
 use brush_render::Splats;
 use brush_render::gaussian_splats::SplatRenderMode;
+use tokio::sync::OnceCell;
+
+static GPU_INIT: OnceCell<()> = OnceCell::const_new();
+
+async fn gpu_setup() {
+    GPU_INIT
+        .get_or_init(|| async {
+            og_train::burn_init_setup().await;
+        })
+        .await;
+}
 
 fn test_splats(n: usize, device: &burn::tensor::Device) -> Splats {
     let pos: Vec<f32> = (0..n).flat_map(|i| [i as f32, 0.0, 0.0]).collect();
@@ -20,8 +31,26 @@ fn test_splats(n: usize, device: &burn::tensor::Device) -> Splats {
 
 #[tokio::test]
 #[ignore = "requires a GPU"]
+async fn splat_means_reads_positions() {
+    gpu_setup().await;
+    let device: burn_wgpu::WgpuDevice = Default::default();
+    let device = device.into();
+    let splats = test_splats(3, &device);
+    let means = og_train::splat_means(&splats).await.expect("means");
+    assert_eq!(
+        means,
+        vec![
+            glam::Vec3::new(0.0, 0.0, 0.0),
+            glam::Vec3::new(1.0, 0.0, 0.0),
+            glam::Vec3::new(2.0, 0.0, 0.0),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a GPU"]
 async fn keep_rows_gathers_and_tint_recolors_dc() {
-    og_train::burn_init_setup().await;
+    gpu_setup().await;
     let device: burn_wgpu::WgpuDevice = Default::default();
     let device = device.into();
     let splats = test_splats(5, &device);

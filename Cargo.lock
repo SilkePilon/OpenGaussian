@@ -5980,6 +5980,7 @@ dependencies = [
  "brush-serde",
  "burn",
  "burn-wgpu",
+ "glam",
  "og-io",
  "tempfile",
  "tokio",
