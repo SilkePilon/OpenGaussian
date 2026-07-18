@@ -118,11 +118,27 @@ mod imp {
                 "Higher captures more view-dependent color",
                 (0.0, 3.0, 1.0, 3.0),
             );
+            let (splat_default, splat_subtitle) = match crate::gpu_mem::total_vram_mb() {
+                Some(vram_mb) => {
+                    let recommended = crate::gpu_mem::recommended_max_splats(vram_mb);
+                    let rounded = (recommended / 100_000) * 100_000;
+                    (
+                        rounded.max(500_000) as f64,
+                        format!(
+                            "Upper bound during densification — {:.0} GB VRAM detected, \
+                             ~{:.1}M splats recommended",
+                            vram_mb as f64 / 1024.0,
+                            recommended as f64 / 1_000_000.0
+                        ),
+                    )
+                }
+                None => (3_000_000.0, "Upper bound during densification".to_string()),
+            };
             spin(
                 &self.max_splats_row,
                 "Max splats",
-                "Upper bound during densification",
-                (100_000.0, 10_000_000.0, 100_000.0, 3_000_000.0),
+                &splat_subtitle,
+                (100_000.0, 10_000_000.0, 100_000.0, splat_default),
             );
             spin(
                 &self.max_res_row,
@@ -366,6 +382,16 @@ impl TrainPanel {
         if !project.borrow().meta.sfm.done {
             win.show_toast("Run pose recovery first");
             return;
+        }
+        if let Some(vram_mb) = crate::gpu_mem::total_vram_mb() {
+            let recommended = crate::gpu_mem::recommended_max_splats(vram_mb);
+            let requested = imp.max_splats_row.value() as u64;
+            if requested > recommended {
+                win.show_toast(&format!(
+                    "Max splats above the ~{:.1}M recommended for this GPU — training may run out of memory",
+                    recommended as f64 / 1_000_000.0
+                ));
+            }
         }
 
         {
@@ -733,11 +759,15 @@ impl TrainPanel {
         imp.epoch.set(imp.epoch.get() + 1);
         imp.running.set(false);
         imp.paused.set(false);
+        let msg = "The training process stopped unexpectedly — this usually means the GPU \
+                   ran out of memory. Lower Max splats or Max resolution and try again.";
+        imp.failed_page.set_description(Some(msg));
+        imp.state_stack.set_visible_child_name("failed");
         if let Some(win) = self.window() {
             win.set_splats_editable(win.train_session().borrow().is_some());
-            win.refresh_stage_statuses();
+            win.set_stage_status(Stage::Train, &StageStatus::Failed(msg.to_string()));
+            win.show_toast("Training stopped unexpectedly");
         }
-        self.refresh_idle_state();
     }
 
     fn persist_train_state(&self, win: &crate::window::Window, checkpoint: &str) {

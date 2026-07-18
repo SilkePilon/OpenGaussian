@@ -1,5 +1,6 @@
 mod app;
 mod chart_data;
+mod gpu_mem;
 mod metrics_chart;
 mod recents;
 mod sfm_installer;
