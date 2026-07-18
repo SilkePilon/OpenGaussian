@@ -1,6 +1,3 @@
-//! Runner tests against stub `colmap`/`glomap` shell scripts written into a
-//! tempdir, plus hand-assembled COLMAP binary-model fixtures.
-
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,40 +8,35 @@ use og_sfm::{Matcher, SfmBinaries, SfmError, SfmEvent, SfmPhase, SfmResult};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-// --- fixture byte assembly (colmap-reader has no writer) -----------------
-// Binary format: https://colmap.github.io/format.html
-
-/// `images.bin` for `names.len()` registered images, 2 keypoints each.
 fn images_bin(names: &[&str]) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&(names.len() as u64).to_le_bytes());
     for (i, name) in names.iter().enumerate() {
-        b.extend_from_slice(&(i as i32 + 1).to_le_bytes()); // image_id
+        b.extend_from_slice(&(i as i32 + 1).to_le_bytes());
         for q in [1.0f64, 0.0, 0.0, 0.0] {
-            b.extend_from_slice(&q.to_le_bytes()); // quat (w, x, y, z)
+            b.extend_from_slice(&q.to_le_bytes());
         }
         for t in [0.1 * i as f64, 0.0, 2.0] {
-            b.extend_from_slice(&t.to_le_bytes()); // tvec
+            b.extend_from_slice(&t.to_le_bytes());
         }
-        b.extend_from_slice(&1i32.to_le_bytes()); // camera_id
+        b.extend_from_slice(&1i32.to_le_bytes());
         b.extend_from_slice(name.as_bytes());
-        b.push(0); // null-terminated name
-        b.extend_from_slice(&2u64.to_le_bytes()); // num_points2D
+        b.push(0);
+        b.extend_from_slice(&2u64.to_le_bytes());
         for p in 0..2 {
-            b.extend_from_slice(&(10.0 * p as f64).to_le_bytes()); // x
-            b.extend_from_slice(&(20.0 * p as f64).to_le_bytes()); // y
-            b.extend_from_slice(&(-1i64).to_le_bytes()); // point3D id
+            b.extend_from_slice(&(10.0 * p as f64).to_le_bytes());
+            b.extend_from_slice(&(20.0 * p as f64).to_le_bytes());
+            b.extend_from_slice(&(-1i64).to_le_bytes());
         }
     }
     b
 }
 
-/// `cameras.bin` with a single OPENCV camera.
 fn cameras_bin() -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&1u64.to_le_bytes());
-    b.extend_from_slice(&1i32.to_le_bytes()); // camera_id
-    b.extend_from_slice(&4i32.to_le_bytes()); // model_id 4 = OPENCV
+    b.extend_from_slice(&1i32.to_le_bytes());
+    b.extend_from_slice(&4i32.to_le_bytes());
     b.extend_from_slice(&320u64.to_le_bytes());
     b.extend_from_slice(&240u64.to_le_bytes());
     for p in [384.0f64, 384.0, 160.0, 120.0, 0.0, 0.0, 0.0, 0.0] {
@@ -53,13 +45,10 @@ fn cameras_bin() -> Vec<u8> {
     b
 }
 
-/// Empty `points3D.bin`.
 fn points3d_bin() -> Vec<u8> {
     0u64.to_le_bytes().to_vec()
 }
 
-/// The hand-assembled fixture bytes must round-trip through colmap-reader
-/// itself, or every other test here proves nothing.
 #[tokio::test]
 async fn fixture_bytes_parse_with_colmap_reader() {
     let bytes = images_bin(&["a.jpg", "b.jpg", "c.jpg"]);
@@ -85,8 +74,6 @@ async fn fixture_bytes_parse_with_colmap_reader() {
     assert!(points.is_empty());
 }
 
-// --- stub environment ------------------------------------------------------
-
 struct StubEnv {
     #[expect(dead_code, reason = "keeps the tempdir alive")]
     tmp: tempfile::TempDir,
@@ -94,7 +81,6 @@ struct StubEnv {
     images_dir: PathBuf,
     database: PathBuf,
     sparse_out: PathBuf,
-    /// Every stub invocation appends its argv here, one line per call.
     call_log: PathBuf,
 }
 
@@ -104,9 +90,6 @@ fn write_exec(path: &Path, content: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Default `colmap` stub: logs argv, then emits captured-style COLMAP
-/// progress lines (on stderr, like the real glog output; plus one stdout
-/// line to exercise stream merging).
 fn colmap_stub_script(call_log: &Path) -> String {
     format!(
         r#"#!/bin/sh
@@ -137,8 +120,6 @@ exit 0
     )
 }
 
-/// Default `glomap` stub: logs argv, creates `<output_path>/0/` and copies
-/// the pre-made model fixtures into it.
 fn glomap_stub_script(call_log: &Path, fixture_dir: &Path) -> String {
     format!(
         r#"#!/bin/sh
@@ -163,9 +144,6 @@ exit 0
     )
 }
 
-/// Build a stub environment: stub binaries, `n_images` dummy input images
-/// (plus one non-image file that must not be counted), and model fixtures
-/// with `registered` registered images for the glomap stub to install.
 fn stub_env(n_images: usize, registered: usize) -> StubEnv {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -203,7 +181,6 @@ fn stub_env(n_images: usize, registered: usize) -> StubEnv {
     }
 }
 
-/// Run `run_sfm` against a stub env, collecting all events.
 async fn run_with_events(
     env: &StubEnv,
     matcher: Matcher,
@@ -231,8 +208,6 @@ async fn run_with_events(
     (result, events)
 }
 
-// --- the tests --------------------------------------------------------------
-
 #[tokio::test]
 async fn happy_path_emits_phases_progress_and_result() {
     let env = stub_env(3, 3);
@@ -248,7 +223,6 @@ async fn happy_path_emits_phases_progress_and_result() {
         }
     );
 
-    // All three phases, in pipeline order.
     let phases: Vec<SfmPhase> = events
         .iter()
         .filter_map(|e| match e {
@@ -261,7 +235,6 @@ async fn happy_path_emits_phases_progress_and_result() {
         vec![SfmPhase::Features, SfmPhase::Matching, SfmPhase::Mapping]
     );
 
-    // Progress from both colmap phases; final feature progress is 3/3.
     let progress: Vec<(u32, u32)> = events
         .iter()
         .filter_map(|e| match e {
@@ -272,7 +245,6 @@ async fn happy_path_emits_phases_progress_and_result() {
     assert!(progress.contains(&(1, 3)), "progress: {progress:?}");
     assert!(progress.contains(&(3, 3)), "progress: {progress:?}");
 
-    // Every raw line is forwarded as Log — from stdout and stderr alike.
     let logs: Vec<&str> = events
         .iter()
         .filter_map(|e| match e {
@@ -287,7 +259,6 @@ async fn happy_path_emits_phases_progress_and_result() {
     assert!(logs.iter().any(|l| l.contains("Processed file [2/3]")));
     assert!(logs.iter().any(|l| l.contains("glomap mapping done")));
 
-    // Command lines: correct subcommands, paths, and flags.
     let calls = fs::read_to_string(&env.call_log).unwrap();
     let lines: Vec<&str> = calls.lines().collect();
     assert_eq!(lines.len(), 3, "calls:\n{calls}");
@@ -351,8 +322,6 @@ async fn failing_process_reports_phase_and_stderr_tail() {
 #[tokio::test]
 async fn cancel_kills_child_promptly() {
     let env = stub_env(3, 3);
-    // Stub that hangs; `exec` so the sleep replaces the shell and the
-    // runner's kill targets the one real process.
     write_exec(
         &env.bins.colmap,
         &format!(
@@ -375,14 +344,11 @@ async fn cancel_kills_child_promptly() {
     assert!(matches!(result, Err(SfmError::Cancelled)), "got {result:?}");
     assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
 
-    // The child must actually be gone, not just abandoned.
     let pid: i32 = fs::read_to_string(env.call_log.with_file_name("stub.pid"))
         .unwrap()
         .trim()
         .parse()
         .unwrap();
-    // The runner reaps the child on kill, so its /proc entry disappears
-    // immediately (a zombie would still have one).
     assert!(
         !Path::new(&format!("/proc/{pid}")).exists(),
         "stub process {pid} still alive after cancel"
@@ -392,9 +358,6 @@ async fn cancel_kills_child_promptly() {
 #[tokio::test]
 async fn cancel_wins_over_stalled_event_receiver() {
     let env = stub_env(3, 3);
-    // Stub that emits enough lines to fill a capacity-1 channel whose
-    // receiver never drains, then hangs: the runner ends up blocked in
-    // events.send(), and cancellation must still kill the child promptly.
     let pid_file = env.call_log.with_file_name("stub.pid");
     write_exec(
         &env.bins.colmap,
@@ -409,7 +372,6 @@ async fn cancel_wins_over_stalled_event_receiver() {
         ),
     );
 
-    // Capacity 1, receiver alive but never draining.
     let (tx, _stalled_rx) = mpsc::channel(1);
     let cancel = CancellationToken::new();
     let fire = cancel.clone();
@@ -447,7 +409,6 @@ async fn cancel_wins_over_stalled_event_receiver() {
 
 #[tokio::test]
 async fn too_few_registered_by_ratio() {
-    // 20 input images, only 3 registered: 3 >= 3 but 3 < 20% of 20.
     let env = stub_env(20, 3);
     let (result, _) = run_with_events(&env, Matcher::Sequential, CancellationToken::new()).await;
     match result {
@@ -460,8 +421,6 @@ async fn too_few_registered_by_ratio() {
 
 #[tokio::test]
 async fn too_few_registered_by_absolute_minimum() {
-    // 2 of 3 registered: 66% is fine by ratio, but below the absolute
-    // minimum of 3.
     let env = stub_env(3, 2);
     let (result, _) = run_with_events(&env, Matcher::Sequential, CancellationToken::new()).await;
     match result {
@@ -472,16 +431,6 @@ async fn too_few_registered_by_absolute_minimum() {
     }
 }
 
-/// Full pipeline against the real vendored COLMAP + GLOMAP binaries.
-///
-/// Ignored by default: needs `vendor/sfm` populated (scripts/fetch-sfm.sh)
-/// and a real dataset directory of images in `$OPENGAUSSIAN_TEST_DATASET`
-/// (see docs/DEVELOPMENT.md). Run with:
-///
-/// ```sh
-/// OPENGAUSSIAN_TEST_DATASET=/path/to/images \
-///     cargo test -p og-sfm --test runner -- --ignored real_binaries
-/// ```
 #[tokio::test]
 #[ignore = "needs real SfM binaries and OPENGAUSSIAN_TEST_DATASET"]
 async fn real_binaries_full_pipeline() {

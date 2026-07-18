@@ -104,10 +104,6 @@ impl Project {
         self.dir.join("colmap.db")
     }
 
-    /// Delete the project's on-disk artifacts inside `dir`: the manifest,
-    /// images, sparse model, checkpoints, and SfM database. Projects are
-    /// created directly in a user-chosen directory, so unrelated files and
-    /// the directory itself are left alone. Missing pieces are ignored.
     pub fn delete_artifacts(dir: &Path) -> std::io::Result<()> {
         fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
             match result {
@@ -155,7 +151,6 @@ mod tests {
         assert!(!p.sparse_dir().exists());
         assert!(!p.checkpoints_dir().exists());
         assert!(!p.database_path().exists());
-        // The folder itself and unrelated files survive.
         assert!(tmp.path().join("notes.txt").is_file());
     }
 

@@ -1,12 +1,8 @@
-//! GPU smoke tests — require a real adapter, so they are `#[ignore]`d by
-//! default. Run with: `cargo test -p og-viewer -- --ignored --nocapture`
-
 use brush_render::Splats;
 use brush_render::gaussian_splats::SplatRenderMode;
 use og_viewer::{CameraRig, SceneInput, Viewer, frustum_lines};
 use og_viewer::{FrustumLines, PointVertex};
 
-/// Deterministic pseudo-random f32 in [0, 1) (LCG; no rand dependency).
 struct Lcg(u64);
 
 impl Lcg {
@@ -23,14 +19,13 @@ impl Lcg {
 }
 
 fn default_camera() -> brush_render::camera::Camera {
-    CameraRig::default().to_camera(1.0) // at (0,0,5) looking at the origin
+    CameraRig::default().to_camera(1.0)
 }
 
 fn frame_has_nonzero(frame: &og_viewer::RgbaFrame) -> bool {
     frame.rgba.iter().any(|&b| b != 0)
 }
 
-/// 1000 random colored points around the origin must leave visible pixels.
 #[tokio::test]
 #[ignore = "requires a GPU"]
 async fn overlay_renders_random_points() {
@@ -72,7 +67,6 @@ async fn overlay_renders_random_points() {
     assert!(frame_has_nonzero(&frame), "overlay frame is all zeros");
 }
 
-/// Frustum wireframes alone must also produce visible pixels.
 #[tokio::test]
 #[ignore = "requires a GPU"]
 async fn overlay_renders_frusta() {
@@ -95,8 +89,6 @@ async fn overlay_renders_frusta() {
     assert!(frame_has_nonzero(&frame), "frusta frame is all zeros");
 }
 
-/// Random splats in front of the camera must render a non-uniform image,
-/// both through the composite path and the float readback path.
 #[tokio::test]
 #[ignore = "requires a GPU"]
 async fn splats_render_nonuniform_image() {
@@ -112,19 +104,17 @@ async fn splats_render_nonuniform_image() {
             rng.in_range(-1.0, 1.0),
             rng.in_range(-1.0, 1.0),
         ]);
-        // DC-only SH; ~[0, 1] color after the 0.5 + C0 * dc transform.
         sh_dc.extend([
             rng.in_range(-1.7, 1.7),
             rng.in_range(-1.7, 1.7),
             rng.in_range(-1.7, 1.7),
         ]);
     }
-    // Identity rotations ([w, x, y, z]), uniform scales, opaque-ish alphas.
     let rot: Vec<f32> = std::iter::repeat_n([1.0, 0.0, 0.0, 0.0], n)
         .flatten()
         .collect();
     let log_scales = vec![0.05f32.ln(); n * 3];
-    let raw_opac = vec![3.0; n]; // sigmoid(3) ~ 0.95
+    let raw_opac = vec![3.0; n];
     let splats = Splats::from_raw(
         pos,
         rot,
@@ -169,7 +159,6 @@ async fn splats_render_nonuniform_image() {
     );
 }
 
-/// Splats + overlay composited in one frame.
 #[tokio::test]
 #[ignore = "requires a GPU"]
 async fn composite_splats_and_overlay() {

@@ -1,17 +1,3 @@
-//! Train stage panel: configure and run Gaussian-splat training with a live
-//! splat preview in the shared viewport, progress readouts, a PSNR /
-//! splat-count chart, pause/resume/stop, and a one-shot automatic retry with
-//! reduced settings when the GPU runs out of memory.
-//!
-//! [`og_train::TrainSession::start`] spawns its driver on tokio (the call
-//! happens inside `crate::runtime().enter()`); [`og_train::TrainEvent`]s come
-//! back over a tokio mpsc channel drained with `glib::spawn_future_local`
-//! (the pattern used throughout the app). The session itself is stored on
-//! [`crate::window::Window`] so it outlives the run — the Export stage
-//! (Task 16) reads the trained splats from it. Live preview is free after
-//! `Viewport::set_splat_view`: the viewport polls the session's splat slot
-//! every render tick.
-
 use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
@@ -27,10 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::metrics_chart::{MetricsChart, Series};
 
-/// Resolution cap applied when retrying after an out-of-memory failure.
 const OOM_RETRY_MAX_RESOLUTION: u32 = 1600;
 
-/// Whether a failure message looks like a GPU out-of-memory condition.
 fn is_oom(msg: &str) -> bool {
     let msg = msg.to_ascii_lowercase();
     ["out of memory", "outofmemory", "allocation"]
@@ -38,8 +22,6 @@ fn is_oom(msg: &str) -> bool {
         .any(|needle| msg.contains(needle))
 }
 
-/// Settings for the automatic OOM retry: half the splat budget, resolution
-/// capped at [`OOM_RETRY_MAX_RESOLUTION`], everything else unchanged.
 fn reduced_for_oom(settings: &TrainSettings) -> TrainSettings {
     TrainSettings {
         max_splats: (settings.max_splats / 2).max(1),
@@ -48,12 +30,8 @@ fn reduced_for_oom(settings: &TrainSettings) -> TrainSettings {
     }
 }
 
-/// How far back the steps/sec rate window reaches.
 const RATE_WINDOW: Duration = Duration::from_secs(15);
 
-/// Steps/sec and ETA seconds from `d_iter` steps over `dt`, with
-/// `remaining` steps to go. `None` until the window is meaningful (at
-/// least one second and one step), so early noise never shows.
 fn rate_and_eta(d_iter: u32, dt: Duration, remaining: u32) -> Option<(f64, u64)> {
     if d_iter == 0 || dt < Duration::from_secs(1) {
         return None;
@@ -68,9 +46,7 @@ mod imp {
 
     #[derive(Default)]
     pub struct TrainPanel {
-        /// Success summary after a finished/stopped run; hidden otherwise.
         pub banner: adw::Banner,
-        /// Named children: "settings", "running", "failed", "nogpu".
         pub state_stack: gtk::Stack,
         pub steps_row: adw::SpinRow,
         pub sh_row: adw::SpinRow,
@@ -84,11 +60,8 @@ mod imp {
         pub rate_label: gtk::Label,
         pub eta_label: gtk::Label,
         pub elapsed_label: gtk::Label,
-        /// (time, iteration) samples inside [`RATE_WINDOW`], newest last.
         pub samples: RefCell<VecDeque<(Instant, u32)>>,
-        /// Total steps of the running session, from the last Step event.
         pub last_total: Cell<u32>,
-        /// The Pause button's icon+label, flipped for Pause/Resume.
         pub pause_content: adw::ButtonContent,
         pub chart: MetricsChart,
         pub pause_btn: gtk::Button,
@@ -96,18 +69,11 @@ mod imp {
         pub failed_page: adw::StatusPage,
         pub running: Cell<bool>,
         pub paused: Cell<bool>,
-        /// One automatic OOM retry per user-started run.
         pub oom_retried: Cell<bool>,
-        /// Bumped whenever a session starts or a run terminally ends, so
-        /// event loops of replaced sessions stop applying stale events.
         pub epoch: Cell<u64>,
-        /// Settings of the running session — the basis for the OOM retry.
         pub run_settings: RefCell<TrainSettings>,
-        /// Latest iteration seen this run; persisted on finish.
         pub last_iter: Cell<u32>,
-        /// Elapsed time accumulated over previous un-paused spans.
         pub elapsed_base: Cell<Duration>,
-        /// When the current un-paused span began; `None` while paused.
         pub span_started: Cell<Option<Instant>>,
     }
 
@@ -125,7 +91,6 @@ mod imp {
 
             self.banner.set_revealed(false);
 
-            // --- "settings": training knobs + Start button ---
             let spin =
                 |row: &adw::SpinRow, title: &str, subtitle: &str, cfg: (f64, f64, f64, f64)| {
                     let (min, max, step, value) = cfg;
@@ -202,9 +167,6 @@ mod imp {
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .build();
 
-            // --- "running": status + progress + readouts + chart + controls.
-            // The readout row (splats · steps/s · time left · elapsed) is
-            // the no-log-reading progress story for training. ---
             self.status_label.add_css_class("title-4");
             self.progress.set_show_text(true);
             for label in [
@@ -255,7 +217,6 @@ mod imp {
                 .child(&running_box)
                 .build();
 
-            // --- "failed": error status page (description set per error) ---
             let retry_btn = gtk::Button::new();
             retry_btn.set_child(Some(
                 &adw::ButtonContent::builder()
@@ -274,7 +235,6 @@ mod imp {
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .build();
 
-            // --- "nogpu": training needs the viewer's GPU ---
             let nogpu_page = adw::StatusPage::builder()
                 .icon_name("video-display-symbolic")
                 .title("No Compatible GPU")
@@ -300,7 +260,6 @@ mod imp {
             vbox.append(&self.state_stack);
             obj.set_child(Some(&vbox));
 
-            // --- Interactions ---
             self.start_btn.connect_clicked(clone!(
                 #[weak]
                 obj,
@@ -322,8 +281,6 @@ mod imp {
                 move |_| obj.refresh_idle_state()
             ));
 
-            // Refresh whenever the panel becomes visible (stage selected /
-            // project opened): GPU availability and the saved train state.
             obj.connect_map(|obj| obj.refresh_idle_state());
         }
     }
@@ -349,20 +306,15 @@ impl TrainPanel {
         Self::default()
     }
 
-    /// Debug-only hook for scripted repros (OPENGAUSSIAN_AUTORUN): starts a
-    /// training run exactly as the Start button would.
     #[cfg(debug_assertions)]
     pub fn debug_start(&self) {
         self.start_run();
     }
 
-    /// The ancestor [`crate::window::Window`], once this widget is rooted.
     fn window(&self) -> Option<crate::window::Window> {
         self.root().and_downcast()
     }
 
-    /// Refresh the non-running UI: no-GPU guard, banner from saved train
-    /// state, and the settings page. No-op mid-run.
     fn refresh_idle_state(&self) {
         let imp = self.imp();
         if imp.running.get() {
@@ -388,8 +340,6 @@ impl TrainPanel {
         imp.state_stack.set_visible_child_name("settings");
     }
 
-    /// The settings currently entered in the UI. `eval_split_every` is not
-    /// exposed in v1 and stays at its default.
     fn read_settings(&self) -> TrainSettings {
         let imp = self.imp();
         TrainSettings {
@@ -402,8 +352,6 @@ impl TrainPanel {
         }
     }
 
-    /// Kick off a training run: validate preconditions, reset stale train
-    /// state, switch the UI to Running, and start the first session.
     fn start_run(&self) {
         let imp = self.imp();
         let Some(win) = self.window() else { return };
@@ -420,8 +368,6 @@ impl TrainPanel {
             return;
         }
 
-        // A re-run replaces the checkpoints, so a previously Done stage must
-        // not stay Done if this run fails or is stopped before any progress.
         {
             let mut p = project.borrow_mut();
             if p.meta.train.last_checkpoint.is_some() {
@@ -429,12 +375,11 @@ impl TrainPanel {
                 if let Err(e) = p.save() {
                     tracing::error!("project save failed: {e}");
                     drop(p);
-                    win.show_error_toast(&format!("Could not save project: {e}"));
+                    win.show_toast(&format!("Could not save project: {e}"));
                 }
             }
         }
 
-        // --- UI to Running ---
         imp.running.set(true);
         imp.paused.set(false);
         imp.oom_retried.set(false);
@@ -456,11 +401,9 @@ impl TrainPanel {
             .set_icon_name("media-playback-pause-symbolic");
         imp.pause_content.set_label("Pause");
         imp.state_stack.set_visible_child_name("running");
-        win.refresh_stage_statuses(); // Export re-locks after the meta reset.
+        win.refresh_stage_statuses();
         win.set_stage_status(Stage::Train, &StageStatus::Running);
 
-        // Elapsed ticker while running (paused time is excluded because the
-        // pause folds the open span into `elapsed_base`).
         let weak = self.downgrade();
         glib::timeout_add_local(Duration::from_millis(500), move || match weak.upgrade() {
             Some(panel) if panel.imp().running.get() => {
@@ -473,8 +416,6 @@ impl TrainPanel {
         self.start_session(self.read_settings());
     }
 
-    /// Start one training session with `settings` and drain its events onto
-    /// the main context. Called for the initial run and for the OOM retry.
     fn start_session(&self, settings: TrainSettings) {
         let imp = self.imp();
         let Some(win) = self.window() else { return };
@@ -485,19 +426,12 @@ impl TrainPanel {
         imp.epoch.set(imp.epoch.get() + 1);
         let epoch = imp.epoch.get();
 
-        // `TrainSession::start` spawns its driver on tokio, so enter the
-        // runtime for the call. The shared burn device was registered by the
-        // viewer warm-up at window construction, long before this point.
         let mut session = {
             let _guard = crate::runtime().enter();
             TrainSession::start(project_dir, settings)
         };
         let mut events = session.events();
-        // The viewport polls this slot every render tick: the live preview.
         win.viewport().set_splat_view(session.splats());
-        // Keep the session alive on the window — the Export stage (Task 16)
-        // reads the trained splats from it after Done/stop. Replacing the
-        // slot drops (and thereby aborts) any previous session.
         *win.train_session().borrow_mut() = Some(session);
 
         let weak = self.downgrade();
@@ -506,7 +440,7 @@ impl TrainPanel {
                 let event = events.recv().await;
                 let Some(panel) = weak.upgrade() else { break };
                 if panel.imp().epoch.get() != epoch {
-                    break; // A newer session (or a stop) superseded this one.
+                    break;
                 }
                 match event {
                     Some(event) => {
@@ -545,8 +479,6 @@ impl TrainPanel {
                         .set_fraction(f64::from(iter) / f64::from(total));
                 }
                 imp.progress.set_text(Some(&format!("{iter} / {total}")));
-                // Feed the steps/sec window (skipped while paused so a
-                // resume does not average in the idle gap).
                 if !imp.paused.get() {
                     let mut samples = imp.samples.borrow_mut();
                     let now = Instant::now();
@@ -566,11 +498,7 @@ impl TrainPanel {
                     .push(Series::SplatCount, imp.last_iter.get(), splat_count as f32);
             }
             TrainEvent::Eval { iter, psnr, .. } => imp.chart.push(Series::Psnr, iter, psnr),
-            // `up_axis` is deliberately ignored: brush's estimate has a
-            // sign bug for z-up scenes, and the viewport is already
-            // oriented by og-viewer's own estimate over the same COLMAP
-            // poses (see overlay::estimate_up).
-            TrainEvent::SplatsUpdated { count, .. } => self.set_splat_count(count),
+            TrainEvent::SplatsUpdated { count } => self.set_splat_count(count),
             TrainEvent::Warning(msg) => {
                 tracing::warn!("training warning: {msg}");
                 if let Some(win) = self.window() {
@@ -600,8 +528,6 @@ impl TrainPanel {
         self.update_rate_eta();
     }
 
-    /// Refresh the steps/sec and ETA readouts from the sample window.
-    /// Blank while paused, before the window stabilizes, or when done.
     fn update_rate_eta(&self) {
         let imp = self.imp();
         let estimate = (!imp.paused.get())
@@ -633,9 +559,6 @@ impl TrainPanel {
         }
     }
 
-    /// Pause/Resume toggle. Pausing freezes the training driver (a step
-    /// already in flight still completes) and the elapsed clock; the sidebar
-    /// stays on Running.
     fn toggle_pause(&self) {
         let imp = self.imp();
         if !imp.running.get() {
@@ -660,8 +583,6 @@ impl TrainPanel {
                 imp.elapsed_base
                     .set(imp.elapsed_base.get() + started.elapsed());
             }
-            // A fresh window on resume: pre-pause samples would fold the
-            // idle gap into the rate.
             imp.samples.borrow_mut().clear();
             imp.pause_content
                 .set_icon_name("media-playback-start-symbolic");
@@ -688,13 +609,10 @@ impl TrainPanel {
         });
     }
 
-    /// Stop the session and wind the run down. A run that made progress
-    /// counts as trained — the last published splats stay readable on the
-    /// kept-alive session, which is exactly what the stop dialog promises.
     fn finish_stopped(&self) {
         let imp = self.imp();
         if !imp.running.get() {
-            return; // Training finished while the dialog was open.
+            return;
         }
         imp.epoch.set(imp.epoch.get() + 1);
         imp.running.set(false);
@@ -718,7 +636,7 @@ impl TrainPanel {
         imp.paused.set(false);
         let Some(win) = self.window() else { return };
         self.persist_train_state(&win, "final");
-        win.refresh_stage_statuses(); // Train Done; Export unlocks.
+        win.refresh_stage_statuses();
         win.show_toast("Training finished");
         self.refresh_idle_state();
     }
@@ -727,15 +645,12 @@ impl TrainPanel {
         let imp = self.imp();
         tracing::error!("training failed: {msg}");
 
-        // Spec: one automatic retry with reduced settings on GPU OOM.
         if is_oom(&msg) && !imp.oom_retried.get() {
             imp.oom_retried.set(true);
             let reduced = reduced_for_oom(&imp.run_settings.borrow());
             if let Some(win) = self.window() {
                 win.show_toast("Ran out of GPU memory — retrying with reduced settings.");
             }
-            // The retry restarts from scratch: reset the per-run readouts,
-            // but keep the elapsed clock going — it is one user-visible run.
             imp.last_iter.set(0);
             imp.chart.clear();
             imp.samples.borrow_mut().clear();
@@ -764,10 +679,6 @@ impl TrainPanel {
         }
     }
 
-    /// The event stream ended without a terminal event: the driver was
-    /// cancelled or the session was dropped from outside the panel (e.g. a
-    /// different project was opened). Wind the UI back down without touching
-    /// project state.
     fn on_stream_closed(&self) {
         let imp = self.imp();
         if !imp.running.get() {
@@ -782,9 +693,6 @@ impl TrainPanel {
         self.refresh_idle_state();
     }
 
-    /// Persist the finished run into the project: `last_checkpoint` marks
-    /// the Train stage Done (unlocking Export), `last_iter` records how far
-    /// training got.
     fn persist_train_state(&self, win: &crate::window::Window, checkpoint: &str) {
         let Some(project) = win.project() else { return };
         let mut p = project.borrow_mut();
@@ -793,7 +701,7 @@ impl TrainPanel {
         if let Err(e) = p.save() {
             tracing::error!("project save failed: {e}");
             drop(p);
-            win.show_error_toast(&format!("Could not save project: {e}"));
+            win.show_toast(&format!("Could not save project: {e}"));
         }
     }
 }

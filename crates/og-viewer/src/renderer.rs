@@ -1,13 +1,3 @@
-//! Offscreen wgpu viewer: renders brush splats and the point/frustum overlay
-//! into an RGBA8 target texture and reads it back to the CPU.
-//!
-//! The splat layer is composited without a CPU round-trip: brush renders in
-//! `TextureMode::Packed` (one RGBA8 pixel per u32 in a storage buffer) and a
-//! fullscreen-triangle pass unpacks that buffer straight onto the target —
-//! the same trick brush's own app uses for its backbuffer. The overlay then
-//! alpha-blends on top in the same render pass, and a single
-//! `copy_texture_to_buffer` readback produces the frame.
-
 use anyhow::Context as _;
 use brush_render::camera::Camera;
 use brush_render::{Splats, TextureMode, burn_glue::resolve_to_cube_float, render_splats};
@@ -15,14 +5,6 @@ use glam::{Mat4, UVec2, Vec3};
 
 use crate::overlay::{FrustumLines, OverlayPipeline, PointVertex};
 
-/// CPU-side frame: tightly packed RGBA8, row-major, top row first.
-///
-/// Alpha is **premultiplied**: brush's rasterizer accumulates
-/// `rgb += color * alpha * transmittance` and [`Viewer::render_scene`]
-/// composites it over a zero background, so `rgb` is already scaled by
-/// coverage (`a = 1 - transmittance`). Overlay fragments are opaque, which
-/// is premultiplied by definition. Tag textures accordingly (e.g. GDK's
-/// `R8g8b8a8Premultiplied`).
 #[derive(Clone, Debug)]
 pub struct RgbaFrame {
     pub width: u32,
@@ -30,9 +12,6 @@ pub struct RgbaFrame {
     pub rgba: Vec<u8>,
 }
 
-/// One frame's worth of scene content. The splat layer draws first (if any),
-/// then the overlay alpha-blends above it when `show_overlay` is set —
-/// pre-SfM the app passes `splats: None` for an overlay-only render.
 #[derive(Clone, Copy)]
 pub struct SceneInput<'a> {
     pub splats: Option<&'a Splats>,
@@ -41,15 +20,10 @@ pub struct SceneInput<'a> {
     pub show_overlay: bool,
 }
 
-/// Composite target format. Non-sRGB so readback bytes are exactly what the
-/// shaders wrote (brush's packed output is already display-referred).
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// Give up on a frame readback after this long (the GPU may be saturated by
-/// training; a stuck map must fail the frame, not hang the render task).
 const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Offscreen renderer owning the wgpu device shared with burn.
 pub struct Viewer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -59,19 +33,12 @@ pub struct Viewer {
     adapter_name: String,
 }
 
-/// Pick the adapter deterministically: an `OPENGAUSSIAN_GPU=<substring>`
-/// override (case-insensitive name match) wins outright; otherwise a
-/// dedicated (discrete) GPU always beats an integrated one, which beats
-/// virtual/software adapters. `PowerPreference::HighPerformance` alone is
-/// only a hint and has picked iGPUs on hybrid laptops.
 async fn pick_adapter(instance: &wgpu::Instance) -> anyhow::Result<wgpu::Adapter> {
     let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
     for a in &adapters {
         tracing::info!(info = ?a.get_info(), "gpu adapter available");
     }
 
-    // An empty value must NOT act as an override: `contains("")` matches
-    // every adapter, which silently defeated discrete-first ranking.
     if let Ok(wanted) = std::env::var("OPENGAUSSIAN_GPU")
         && !wanted.trim().is_empty()
     {
@@ -103,7 +70,6 @@ async fn pick_adapter(instance: &wgpu::Instance) -> anyhow::Result<wgpu::Adapter
         return Ok(a);
     }
 
-    // Enumeration came up empty (some drivers only answer request_adapter).
     instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -114,21 +80,11 @@ async fn pick_adapter(instance: &wgpu::Instance) -> anyhow::Result<wgpu::Adapter
 }
 
 impl Viewer {
-    /// Create the wgpu instance/adapter/device (offscreen) and register the
-    /// device with burn via [`og_train::burn_init_device`] so the trainer and
-    /// viewer share one GPU context. Call once per process.
-    ///
-    /// Adapter choice is deterministic: a dedicated (discrete) GPU always
-    /// wins over an integrated one. `OPENGAUSSIAN_GPU=<substring>` overrides
-    /// the ranking by case-insensitive adapter-name match.
     pub async fn new() -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pick_adapter(&instance).await?;
         tracing::info!(info = ?adapter.get_info(), "og-viewer adapter");
 
-        // Mirror brush's own device request (see brush-app): everything the
-        // adapter offers except MAPPABLE_PRIMARY_BUFFERS, full adapter
-        // limits, and passthrough shaders for cubecl's compiled kernels.
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("og-viewer+burn"),
@@ -138,8 +94,6 @@ impl Viewer {
                 required_limits: adapter.limits(),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
-                // SAFETY: passthrough shaders are required by cubecl and are
-                // only fed cubecl's own compiler output.
                 experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
             })
             .await
@@ -162,21 +116,14 @@ impl Viewer {
         })
     }
 
-    /// The burn device registered for this viewer's wgpu context. Tensors
-    /// created on it (e.g. `Splats::from_raw`) render without copies.
     pub fn burn_device(&self) -> &burn_wgpu::WgpuDevice {
         &self.burn_device
     }
 
-    /// Human-readable name of the GPU adapter in use (e.g. shown in the UI so
-    /// hybrid-laptop users can confirm the dedicated GPU was picked).
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
 
-    /// Render splats alone via brush's float pipeline and read the [H, W, 4]
-    /// f32 tensor back to RGBA8. Simpler than [`Self::render_scene`] but does
-    /// a tensor readback; prefer `render_scene` for interactive frames.
     pub async fn render_splats_rgba(
         &mut self,
         splats: &Splats,
@@ -215,7 +162,6 @@ impl Viewer {
         })
     }
 
-    /// Render the overlay alone over a transparent background.
     pub async fn render_overlay_rgba(
         &mut self,
         points: &[PointVertex],
@@ -238,8 +184,6 @@ impl Viewer {
         .await
     }
 
-    /// Render a full frame: splats (if any) with the overlay composited
-    /// above, in one GPU pass with a single readback.
     pub async fn render_scene(
         &mut self,
         scene: SceneInput<'_>,
@@ -249,8 +193,6 @@ impl Viewer {
     ) -> anyhow::Result<RgbaFrame> {
         anyhow::ensure!(w > 0 && h > 0, "render size {w}x{h} must be non-zero");
 
-        // Render splats first (async, burn-side) so the packed buffer exists
-        // before we record the composite pass. Same queue => ordering holds.
         let splat_img = match scene.splats {
             Some(splats) => Some(
                 render_splats(
@@ -283,7 +225,6 @@ impl Viewer {
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Bind the packed splat tensor's storage buffer for the blit.
         let blit_bind_group = match &splat_img {
             Some(img) => {
                 let prim = resolve_to_cube_float(img.clone());
@@ -340,7 +281,6 @@ impl Viewer {
             }
         }
 
-        // Single readback of the composited frame (256-byte-aligned rows).
         let padded_bpr = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -377,14 +317,6 @@ impl Viewer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        // Wait for the map WITHOUT a blocking `PollType::Wait`: a blocking
-        // wait holds the device fence lock while waiting for the *latest*
-        // fence value — and the trainer's cubecl stream submits to the same
-        // queue concurrently, needing that lock to signal that very value.
-        // That circular wait froze the app whenever the 3D view was open
-        // during training (sometimes escalating to a lost device). A
-        // non-blocking `Poll` in a short async sleep loop advances the
-        // fence and fires the callback with no lock held across the wait.
         let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
         loop {
             self.device
@@ -427,20 +359,15 @@ impl Viewer {
     }
 }
 
-/// View-projection matrix matching brush's camera convention: camera-local
-/// `+Z` forward / `+Y` down, projected to wgpu NDC (`+Y` up, depth [0, 1]).
 fn view_proj(cam: &Camera) -> Mat4 {
     const NEAR: f32 = 0.01;
     const FAR: f32 = 10_000.0;
     let aspect = ((cam.fov_x / 2.0).tan() / (cam.fov_y / 2.0).tan()) as f32;
     let proj = Mat4::perspective_lh(cam.fov_y as f32, aspect, NEAR, FAR);
-    // perspective_lh expects +Y up in view space; brush cameras are +Y down.
     let flip_y = Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
     proj * flip_y * Mat4::from(cam.world_to_local())
 }
 
-/// Fullscreen-triangle pass unpacking brush's packed RGBA8 splat render from
-/// a storage buffer onto the composite target.
 struct SplatBlitPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -455,7 +382,7 @@ impl SplatBlitPipeline {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("og-viewer splat blit uniforms"),
-            size: 8, // img_width, img_height: u32
+            size: 8,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -504,7 +431,6 @@ impl SplatBlitPipeline {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    // The splat layer is the background: replace.
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],

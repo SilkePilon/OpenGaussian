@@ -1,7 +1,3 @@
-// Fullscreen blit of brush's packed splat render (one RGBA8 pixel per u32,
-// row-major [H, W]) onto the composite target. Same unpacking as brush's own
-// splat backbuffer shader.
-
 struct Uniforms {
     img_width: u32,
     img_height: u32,
@@ -17,7 +13,6 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
-    // Oversized fullscreen triangle.
     var out: VsOut;
     let x = f32((vertex_index << 1u) & 2u);
     let y = f32(vertex_index & 2u);

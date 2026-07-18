@@ -1,6 +1,3 @@
-// Overlay pass: sparse points (point-list) and camera frusta (line-list).
-// Depth-less; blended alpha-over whatever is already in the target.
-
 struct Uniforms {
     view_proj: mat4x4<f32>,
 }

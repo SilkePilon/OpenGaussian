@@ -1,15 +1,8 @@
-//! Integration test for GStreamer-backed frame extraction. Builds a
-//! tiny H.264/MP4 clip with `videotestsrc` and extracts frames from it.
-//! Skips gracefully (with a note on stderr) when GStreamer or the
-//! required encoder elements are unavailable on the machine.
-
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use og_io::video::{ExtractOptions, extract_frames};
 use std::path::Path;
 
-/// Encode a 30-frame 64x64 test clip at `out`. Returns `false` (skip)
-/// if GStreamer init fails or required elements are missing.
 fn build_test_clip(out: &Path) -> bool {
     if let Err(e) = gst::init() {
         eprintln!("SKIP: gst::init() failed: {e}");
@@ -70,10 +63,9 @@ fn extracts_every_nth_frame_from_test_clip() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let clip = tmp.path().join("clip.mp4");
     if !build_test_clip(&clip) {
-        return; // skip note already printed
+        return;
     }
 
-    // Plain interval sampling: 30 frames / every 10th => 3 jpgs.
     let dest = tmp.path().join("frames_nth");
     let mut calls: Vec<u32> = Vec::new();
     let opts = ExtractOptions {
@@ -95,11 +87,9 @@ fn extracts_every_nth_frame_from_test_clip() {
         "progress is monotonic"
     );
 
-    // Decoded jpgs should have the clip's dimensions.
     let img = image::open(dest.join("frame_00001.jpg")).expect("decode extracted jpg");
     assert_eq!((img.width(), img.height()), (64, 64));
 
-    // Sharpness selection: same clip, windows of 10, keep sharpest => 3 jpgs.
     let dest_sharp = tmp.path().join("frames_sharp");
     let mut last = 0u32;
     let opts = ExtractOptions {
@@ -121,7 +111,7 @@ fn every_nth_zero_keeps_every_frame() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let clip = tmp.path().join("clip.mp4");
     if !build_test_clip(&clip) {
-        return; // skip note already printed
+        return;
     }
 
     let dest = tmp.path().join("frames_all");
@@ -141,10 +131,6 @@ fn garbage_file_errors_instead_of_hanging() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    // Valid extension, garbage bytes: typefind/decodebin fails after
-    // construction, so the error surfaces on the bus mid-pipeline. This
-    // exercises the post-construction failure path (teardown must still
-    // run and the call must return an error rather than spin forever).
     let bogus = tmp.path().join("garbage.mp4");
     std::fs::write(&bogus, vec![0xABu8; 4096]).expect("write garbage clip");
 

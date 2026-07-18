@@ -1,10 +1,3 @@
-//! GPU end-to-end smoke test. Requires a working wgpu device and a
-//! COLMAP-format dataset directory (`images/` + `sparse/0/`) pointed to by
-//! `OPENGAUSSIAN_TEST_DATASET`.
-//!
-//! Run with: `OPENGAUSSIAN_TEST_DATASET=/path/to/dataset \
-//!     cargo test -p og-train -- --ignored`
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -73,8 +66,6 @@ async fn train_200_steps_and_export_ply() {
         bytes.len()
     );
 
-    // CPU readback should agree with the snapshot and satisfy the SPZ
-    // writer's buffer invariants.
     let raw = session
         .read_splats()
         .await

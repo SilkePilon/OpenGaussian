@@ -1,18 +1,3 @@
-//! Parses `[done/total]` progress counters out of COLMAP log lines.
-
-/// Extract a `(done, total)` progress pair from a COLMAP output line.
-///
-/// Matches the first `[<digits>/<digits>` occurrence (the equivalent of
-/// the regex `\[(\d+)/(\d+)`), which covers all three COLMAP progress
-/// forms:
-///
-/// - `Processed file [123/456]` (feature extraction)
-/// - `Matching block [12/34, 5/34]` (exhaustive matcher — the first pair
-///   is the outer block counter)
-/// - `Matching image [7/50]` (sequential matcher)
-///
-/// Lines with non-numeric brackets (e.g. `Elapsed time: 0.005 [minutes]`)
-/// yield `None`.
 pub fn parse_line(line: &str) -> Option<(u32, u32)> {
     let bytes = line.as_bytes();
     let mut search_from = 0;
@@ -26,7 +11,6 @@ pub fn parse_line(line: &str) -> Option<(u32, u32)> {
     None
 }
 
-/// Try to parse `<digits>/<digits>` starting at byte offset `at`.
 fn parse_pair_at(bytes: &[u8], at: usize) -> Option<(u32, u32)> {
     let (done, rest) = take_number(bytes, at)?;
     if bytes.get(rest) != Some(&b'/') {
@@ -36,9 +20,6 @@ fn parse_pair_at(bytes: &[u8], at: usize) -> Option<(u32, u32)> {
     Some((done, total))
 }
 
-/// Parse a run of ASCII digits at `at`; returns the value and the offset
-/// one past the last digit. `None` if there is no digit at `at` or the
-/// value overflows `u32`.
 fn take_number(bytes: &[u8], at: usize) -> Option<(u32, usize)> {
     let mut end = at;
     while bytes.get(end).is_some_and(u8::is_ascii_digit) {
@@ -104,9 +85,6 @@ mod tests {
         );
     }
 
-    /// Feed every line of the captured real-COLMAP fixture logs through the
-    /// parser: progress must be monotonically non-decreasing and the final
-    /// parsed line must report completion (`done == total`).
     #[test]
     fn fixture_logs_parse_monotonic_and_complete() {
         for (name, content, min_hits) in [

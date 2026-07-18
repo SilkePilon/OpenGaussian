@@ -1,25 +1,8 @@
-//! Image import: copy supported image files into a project's images
-//! directory, normalizing filenames to `frame_NNNNN.<ext>` in sorted
-//! source order. Unsupported files are skipped with a reason rather than
-//! failing the whole import.
-
 use crate::{ImportError, ImportReport};
 use std::path::{Path, PathBuf};
 
-/// Image file extensions (lowercase) that [`import_images`] accepts.
-/// Exported so UIs can build matching file filters.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 
-/// Import `sources` into `dest_dir`, copying supported image files as
-/// `frame_00001.<ext>`, `frame_00002.<ext>`, … in sorted source order
-/// (original extension, lowercased). Files with unsupported or missing
-/// extensions are recorded in [`ImportReport::skipped`] rather than
-/// aborting the import.
-///
-/// Returns [`ImportError::NoImages`] only if `sources` is empty. A
-/// non-empty source list where every file was skipped returns
-/// `Ok(report)` with `imported == 0` and the skip reasons populated,
-/// so callers can explain why nothing was imported.
 pub fn import_images(sources: &[PathBuf], dest_dir: &Path) -> Result<ImportReport, ImportError> {
     if sources.is_empty() {
         return Err(ImportError::NoImages);

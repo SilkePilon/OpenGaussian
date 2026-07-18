@@ -1,13 +1,7 @@
-//! Pure data model behind the metrics chart: fixed-capacity ring buffers of
-//! `(iteration, value)` samples and min/max normalization into the unit
-//! square. Kept free of GTK so the math is unit-testable.
-
 use std::collections::VecDeque;
 
-/// Samples kept per series; the oldest are dropped beyond this.
 pub const SERIES_CAPACITY: usize = 4096;
 
-/// A fixed-capacity ring buffer of `(iteration, value)` samples.
 #[derive(Debug, Clone)]
 pub struct RingSeries {
     points: VecDeque<(u32, f32)>,
@@ -21,9 +15,6 @@ impl Default for RingSeries {
 }
 
 impl RingSeries {
-    /// # Panics
-    ///
-    /// Panics if `capacity` is zero.
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "ring capacity must be nonzero");
         Self {
@@ -32,7 +23,6 @@ impl RingSeries {
         }
     }
 
-    /// Append a sample, dropping the oldest one when full.
     pub fn push(&mut self, iter: u32, value: f32) {
         if self.points.len() == self.capacity {
             self.points.pop_front();
@@ -44,25 +34,19 @@ impl RingSeries {
         self.points.clear();
     }
 
-    /// The most recently pushed sample.
     pub fn last(&self) -> Option<(u32, f32)> {
         self.points.back().copied()
     }
 
-    /// All samples, oldest first.
     pub fn points(&self) -> Vec<(u32, f32)> {
         self.points.iter().copied().collect()
     }
 
-    /// Samples in insertion order (oldest first).
     pub fn iter(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
         self.points.iter().copied()
     }
 }
 
-/// The combined iteration range across all given series, or `None` when
-/// every series is empty. Chart polylines share this x domain so both curves
-/// line up on the same iteration axis.
 pub fn x_domain(series: &[&RingSeries]) -> Option<(u32, u32)> {
     let mut range: Option<(u32, u32)> = None;
     for s in series {
@@ -76,12 +60,6 @@ pub fn x_domain(series: &[&RingSeries]) -> Option<(u32, u32)> {
     range
 }
 
-/// Map samples into the unit square: x by iteration position within
-/// `[x_min, x_max]`, y min/max-normalized over the samples themselves
-/// (0 = smallest value, 1 = largest).
-///
-/// Degenerate ranges never divide by zero: a single-point x domain and a
-/// constant (or all-NaN) series both map to the centre, `0.5`.
 pub fn normalize(points: &[(u32, f32)], x_min: u32, x_max: u32) -> Vec<(f32, f32)> {
     if points.is_empty() {
         return Vec::new();
@@ -111,8 +89,6 @@ pub fn normalize(points: &[(u32, f32)], x_min: u32, x_max: u32) -> Vec<(f32, f32
         .collect()
 }
 
-/// Compact human-readable count: `950` → `"950"`, `12_345` → `"12.3k"`,
-/// `3_000_000` → `"3.0M"`.
 pub fn format_count(n: u32) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", f64::from(n) / 1e6)
@@ -169,14 +145,13 @@ mod tests {
     fn normalize_maps_min_max_to_unit_square() {
         let points = [(100, 10.0), (200, 30.0), (300, 20.0)];
         let norm = normalize(&points, 100, 300);
-        assert_eq!(norm[0], (0.0, 0.0)); // x_min, y_min
-        assert_eq!(norm[1], (0.5, 1.0)); // midpoint, y_max
-        assert_eq!(norm[2], (1.0, 0.5)); // x_max, mid value
+        assert_eq!(norm[0], (0.0, 0.0));
+        assert_eq!(norm[1], (0.5, 1.0));
+        assert_eq!(norm[2], (1.0, 0.5));
     }
 
     #[test]
     fn normalize_uses_shared_x_domain_wider_than_series() {
-        // A series covering only part of the shared domain stays in its slot.
         let points = [(50, 1.0), (100, 2.0)];
         let norm = normalize(&points, 0, 200);
         assert_eq!(norm[0], (0.25, 0.0));

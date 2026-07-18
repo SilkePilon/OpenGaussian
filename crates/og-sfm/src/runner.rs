@@ -1,15 +1,3 @@
-//! Async pipeline runner: feature extraction → matching → mapping.
-//!
-//! Each phase spawns a subprocess ([COLMAP] twice, then [GLOMAP]), merges
-//! its stdout and stderr line streams, forwards every raw line as
-//! [`SfmEvent::Log`], and surfaces `[done/total]` counters as
-//! [`SfmEvent::Progress`]. After mapping, the resulting
-//! `<sparse_out>/0/images.bin` is read back with `colmap-reader` to count
-//! how many input images were registered.
-//!
-//! [COLMAP]: https://colmap.github.io
-//! [GLOMAP]: https://github.com/colmap/glomap
-
 use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
@@ -22,29 +10,10 @@ use tokio_util::sync::CancellationToken;
 use crate::progress::parse_line;
 use crate::{Matcher, SfmBinaries, SfmError, SfmEvent, SfmPhase, SfmResult};
 
-/// How many trailing stderr lines to keep for [`SfmError::ProcessFailed`].
 const STDERR_TAIL_LINES: usize = 20;
 
-/// Image file extensions counted as pipeline input (matches what COLMAP's
-/// feature extractor will pick up from our flat frame directories).
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "tif", "tiff", "bmp"];
 
-/// Run the full SfM pipeline: `colmap feature_extractor`, `colmap
-/// {sequential,exhaustive}_matcher`, `glomap mapper`.
-///
-/// * `images_dir` — flat directory of input images.
-/// * `database` — path for the COLMAP feature/match database (created).
-/// * `sparse_out` — output directory; the mapper writes the model to
-///   `<sparse_out>/0/`.
-/// * `events` — receives [`SfmEvent`]s; a lagging or dropped receiver
-///   never fails the run.
-/// * `cancel` — cooperative cancellation; the running child process is
-///   killed and [`SfmError::Cancelled`] returned.
-///
-/// No GPU flags are passed — COLMAP autodetects its backend (a CUDA build
-/// uses CUDA automatically). On hybrid-graphics machines the COLMAP
-/// subprocesses are routed onto the discrete GPU via environment
-/// variables; see [`crate::gpu`].
 pub async fn run_sfm(
     bins: &SfmBinaries,
     images_dir: &Path,
@@ -100,7 +69,6 @@ pub async fn run_sfm(
     Ok(SfmResult { registered, total })
 }
 
-/// Count image files (by extension) directly inside `images_dir`.
 fn count_input_images(images_dir: &Path) -> Result<u32, SfmError> {
     let mut count = 0u32;
     for entry in std::fs::read_dir(images_dir)? {
@@ -117,19 +85,12 @@ fn count_input_images(images_dir: &Path) -> Result<u32, SfmError> {
     Ok(count)
 }
 
-/// Read `images.bin` of the reconstructed model and count registered images.
 async fn count_registered(images_bin: &Path) -> Result<u32, SfmError> {
     let file = tokio::fs::File::open(images_bin).await?;
     let images = colmap_reader::read_images(BufReader::new(file), true, false).await?;
     Ok(images.len() as u32)
 }
 
-/// Spawn one pipeline subprocess and pump its output until it exits.
-///
-/// stdout and stderr are consumed concurrently line-by-line; each line is
-/// forwarded as [`SfmEvent::Log`], and any line with a `[done/total]`
-/// counter additionally as [`SfmEvent::Progress`]. The last
-/// [`STDERR_TAIL_LINES`] stderr lines are retained for error reporting.
 async fn run_phase(
     mut cmd: Command,
     phase: SfmPhase,
@@ -155,9 +116,6 @@ async fn run_phase(
     let mut tail: VecDeque<String> = VecDeque::with_capacity(STDERR_TAIL_LINES);
 
     loop {
-        // Any Err produced by an arm falls through to the kill below, so a
-        // cancellation observed *inside* an arm (e.g. mid-send while the
-        // event channel is full) still kills the child promptly.
         let step: Result<(), SfmError> = tokio::select! {
             _ = cancel.cancelled() => Err(SfmError::Cancelled),
             line = stdout.next_line(), if !stdout_done => match line {
@@ -183,7 +141,6 @@ async fn run_phase(
                 Err(err) => Err(err.into()),
             },
             status = child.wait(), if stdout_done && stderr_done => {
-                // The child has already exited here; no kill needed.
                 let status = status?;
                 if !status.success() {
                     tracing::warn!(%phase, %status, "subprocess failed");
@@ -198,15 +155,12 @@ async fn run_phase(
 
         if let Err(err) = step {
             tracing::info!(%phase, %err, "stopping; killing child");
-            // kill() also reaps the child, so no zombie is left behind.
             child.kill().await.ok();
             return Err(err);
         }
     }
 }
 
-/// Forward one output line: always as `Log`, plus `Progress` if it carries
-/// a `[done/total]` counter. Fails only with [`SfmError::Cancelled`].
 async fn forward_line(
     line: &str,
     events: &mpsc::Sender<SfmEvent>,
@@ -218,10 +172,6 @@ async fn forward_line(
     send(events, cancel, SfmEvent::Log(line.to_owned())).await
 }
 
-/// Send an event, ignoring a dropped receiver — event delivery is
-/// best-effort and must never fail the pipeline. The send is raced against
-/// cancellation so a full channel with a stalled receiver cannot delay a
-/// cancel: in that case [`SfmError::Cancelled`] is returned instead.
 async fn send(
     events: &mpsc::Sender<SfmEvent>,
     cancel: &CancellationToken,
@@ -231,7 +181,6 @@ async fn send(
         biased;
         _ = cancel.cancelled() => Err(SfmError::Cancelled),
         result = events.send(event) => {
-            // A dropped receiver is fine; the pipeline keeps running.
             let _ = result;
             Ok(())
         }

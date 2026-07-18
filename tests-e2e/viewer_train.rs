@@ -1,18 +1,3 @@
-//! Repro / regression test for the freeze seen when the 3D viewer window is
-//! open during training: runs a brush training session and the og-viewer
-//! `render_scene` loop concurrently (no GTK involved) and asserts both keep
-//! making progress.
-//!
-//! Needs a GPU and a prepared project directory (an `images/` folder plus a
-//! `sparse/0` COLMAP model), pointed to by `OPENGAUSSIAN_TEST_PROJECT`. The
-//! test never writes into that directory: it builds a temp project that
-//! symlinks `images/` and `sparse/` and keeps its own `checkpoints/`.
-//!
-//! ```sh
-//! OPENGAUSSIAN_TEST_PROJECT=~/Pictures/Testing \
-//!     cargo test -p tests-e2e --test viewer_train -- --ignored --nocapture
-//! ```
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -21,12 +6,8 @@ use std::time::{Duration, Instant};
 use og_train::{TrainEvent, TrainSession, TrainSettings};
 use og_viewer::{CameraRig, SceneInput, Viewer};
 
-/// Steps to train for; the freeze reproduced within the first ~100.
 const TOTAL_STEPS: u32 = 400;
-/// Overall wall-clock budget (dataset load included).
 const TEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// If neither a train event nor a finished render happens for this long,
-/// declare the pipeline stalled (the bug this test exists to catch).
 const STALL_AFTER: Duration = Duration::from_secs(120);
 
 #[tokio::test(flavor = "multi_thread")]
@@ -46,19 +27,15 @@ async fn training_and_viewer_progress_concurrently() {
         "no sparse/0 in source"
     );
 
-    // Temp project: symlinked inputs, private checkpoints dir.
     let tmp = tempfile::tempdir().expect("tempdir");
     let project = tmp.path().join("repro");
     std::fs::create_dir_all(project.join("checkpoints")).unwrap();
     std::os::unix::fs::symlink(source.join("images"), project.join("images")).unwrap();
     std::os::unix::fs::symlink(source.join("sparse"), project.join("sparse")).unwrap();
 
-    // Viewer first: registers the shared burn device, exactly like the app.
     let viewer = Viewer::new().await.expect("Viewer::new");
     eprintln!("[repro] GPU: {}", viewer.adapter_name());
 
-    // App-scale knobs (env-overridable so the failing configuration can be
-    // bisected): defaults mirror the app's TrainSettings defaults.
     let env_u32 = |name: &str, default: u32| -> u32 {
         std::env::var(name)
             .ok()
@@ -75,7 +52,6 @@ async fn training_and_viewer_progress_concurrently() {
          render={render_w}x{render_h} overlay={overlay}"
     );
 
-    // Optional sparse overlay, like the pop-out shows after SfM.
     let (points, frusta) = if overlay {
         let scene = og_viewer::load_sparse(&source.join("sparse").join("0")).expect("load_sparse");
         (scene.points, scene.frusta)
@@ -92,7 +68,7 @@ async fn training_and_viewer_progress_concurrently() {
         total_steps: TOTAL_STEPS,
         max_resolution,
         max_splats,
-        eval_split_every: None, // no eval passes; pure train steps
+        eval_split_every: None,
         ..TrainSettings::default()
     };
     let mut session = TrainSession::start(project, settings);
@@ -103,7 +79,6 @@ async fn training_and_viewer_progress_concurrently() {
     let frames = Arc::new(AtomicU32::new(0));
     let last_progress = Arc::new(std::sync::Mutex::new(Instant::now()));
 
-    // Render loop: mirrors the viewport's ~30 fps polling of the live view.
     let render_steps = steps.clone();
     let render_frames = frames.clone();
     let render_progress = last_progress.clone();
@@ -137,7 +112,6 @@ async fn training_and_viewer_progress_concurrently() {
         }
     });
 
-    // Event drain + stall watchdog.
     let drain = async {
         loop {
             let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
@@ -190,7 +164,6 @@ async fn training_and_viewer_progress_concurrently() {
     );
 }
 
-/// Minimal `~` expansion so the env var can be passed unexpanded.
 fn shellexpand(path: &str) -> String {
     match (path.strip_prefix("~/"), std::env::var("HOME")) {
         (Some(rest), Ok(home)) => format!("{home}/{rest}"),

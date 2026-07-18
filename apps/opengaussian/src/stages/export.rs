@@ -1,18 +1,3 @@
-//! Export stage panel: save the trained splats as PLY (universal) or SPZ
-//! (compact), with a destination picker, a success toast that can open the
-//! containing folder, and a transient success page that closes out the
-//! wizard ("Open Folder" / "Export Again").
-//!
-//! Two export sources exist. With a live [`og_train::TrainSession`] on the
-//! window (training just ran), the latest splat snapshot is read from the
-//! session's [`og_train::SplatView`] — a `Send` clone, so the GPU readback /
-//! serialization runs on [`crate::runtime`] without borrowing the session
-//! across an await. Without a session in memory (the app was restarted after
-//! training), PLY export copies the newest brush checkpoint from the
-//! project's `checkpoints/` directory (`checkpoint_{iter}.ply`, newest by
-//! iteration number); SPZ needs splats on the GPU, so it is only offered
-//! while a session is alive.
-
 use gtk::{gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
@@ -26,7 +11,6 @@ use std::cell::{Cell, RefCell};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Export file formats, in the order they appear in the format combo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     Ply,
@@ -42,9 +26,7 @@ impl Format {
     }
 }
 
-/// Combo entries when a live session exists (both formats)...
 const FORMATS_LIVE: [&str; 2] = ["PLY — universal", "SPZ — compact"];
-/// ...and when only a checkpoint file is available (PLY copy only).
 const FORMATS_CHECKPOINT: [&str; 1] = ["PLY — universal"];
 
 mod imp {
@@ -52,21 +34,15 @@ mod imp {
 
     #[derive(Default)]
     pub struct ExportPanel {
-        /// Named children: "locked" (train first), "ready", and "done"
-        /// (transient success page after an export).
         pub state_stack: gtk::Stack,
-        /// Success page shown after an export; description carries the path.
         pub done_page: adw::StatusPage,
-        /// Destination of the last successful export, for "Open Folder".
         pub last_export_path: RefCell<Option<PathBuf>>,
         pub format_row: adw::ComboRow,
-        /// Where the splats will come from (live session / checkpoint file).
         pub source_row: adw::ActionRow,
         pub export_btn: gtk::Button,
         pub btn_spinner: adw::Spinner,
         pub btn_label: gtk::Label,
         pub exporting: Cell<bool>,
-        /// Whether the format combo currently offers SPZ (live session only).
         pub spz_offered: Cell<bool>,
     }
 
@@ -82,14 +58,12 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
 
-            // --- "locked": Export needs a trained splat first ---
             let locked_page = adw::StatusPage::builder()
                 .icon_name("changes-prevent-symbolic")
                 .title("Train First")
                 .description("Run the Train stage — the trained splats are what gets exported.")
                 .build();
 
-            // --- "ready": format + source rows, Export button ---
             self.format_row.set_title("Format");
             self.format_row
                 .set_model(Some(&gtk::StringList::new(&FORMATS_LIVE)));
@@ -126,7 +100,6 @@ mod imp {
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .build();
 
-            // --- "done": transient success page after an export ---
             self.done_page.set_icon_name(Some("object-select-symbolic"));
             self.done_page.set_title("Export Complete");
             let open_btn = gtk::Button::new();
@@ -169,21 +142,18 @@ mod imp {
             vbox.append(&self.state_stack);
             obj.set_child(Some(&vbox));
 
-            // --- Interactions ---
             self.export_btn.connect_clicked(clone!(
                 #[weak]
                 obj,
                 move |_| obj.export_flow()
             ));
 
-            // Back to the ready state (re-derived, like showing the panel).
             again_btn.connect_clicked(clone!(
                 #[weak]
                 obj,
                 move |_| obj.refresh_state()
             ));
 
-            // Same mechanism as the success toast's "Open Folder" action.
             open_btn.connect_clicked(clone!(
                 #[weak(rename_to = panel)]
                 obj,
@@ -204,8 +174,6 @@ mod imp {
                 }
             ));
 
-            // Refresh whenever the panel becomes visible (stage selected /
-            // project opened): session may have come or gone.
             obj.connect_map(|obj| obj.refresh_state());
         }
     }
@@ -231,14 +199,10 @@ impl ExportPanel {
         Self::default()
     }
 
-    /// The ancestor [`crate::window::Window`], once this widget is rooted.
     fn window(&self) -> Option<crate::window::Window> {
         self.root().and_downcast()
     }
 
-    /// Re-derive the panel state: locked until something exportable exists
-    /// (a live session or a saved checkpoint); SPZ only with a live session.
-    /// No-op mid-export so the running UI is not torn down.
     fn refresh_state(&self) {
         let imp = self.imp();
         if imp.exporting.get() {
@@ -260,8 +224,6 @@ impl ExportPanel {
             return;
         }
 
-        // Only rebuild the combo model when the offering actually changes,
-        // so re-showing the panel keeps the user's format selection.
         if imp.spz_offered.get() != session_alive || imp.format_row.model().is_none() {
             let entries: &[&str] = if session_alive {
                 &FORMATS_LIVE
@@ -286,7 +248,6 @@ impl ExportPanel {
         imp.state_stack.set_visible_child_name("ready");
     }
 
-    /// The format currently selected in the combo.
     fn selected_format(&self) -> Format {
         match self.imp().format_row.selected() {
             1 if self.imp().spz_offered.get() => Format::Spz,
@@ -294,8 +255,6 @@ impl ExportPanel {
         }
     }
 
-    /// "Export…": pick a destination (the save dialog confirms overwrites
-    /// natively), then run the export off the main thread.
     fn export_flow(&self) {
         let Some(win) = self.window() else { return };
         let Some(project) = win.project() else { return };
@@ -322,7 +281,6 @@ impl ExportPanel {
 
         let panel = self.clone();
         glib::spawn_future_local(async move {
-            // Err covers dismissal as well as real failures; nothing to do.
             let Ok(file) = dialog.save_future(Some(&win)).await else {
                 return;
             };
@@ -331,9 +289,6 @@ impl ExportPanel {
         });
     }
 
-    /// Run the export on [`crate::runtime`] and report the result back on
-    /// the main context. The splat view (when a session is alive) is cloned
-    /// out under a short borrow — never held across an await.
     fn begin_export(&self, format: Format, path: PathBuf) {
         let Some(win) = self.window() else { return };
         let Some(project) = win.project() else { return };
@@ -367,8 +322,6 @@ impl ExportPanel {
         });
     }
 
-    /// Back on the main context: restore the idle UI and toast the outcome
-    /// (success toasts carry an "Open Folder" action on the exported file).
     fn finish_export(&self, result: anyhow::Result<()>, path: &Path) {
         let imp = self.imp();
         imp.exporting.set(false);
@@ -407,19 +360,14 @@ impl ExportPanel {
                 imp.last_export_path
                     .borrow_mut()
                     .replace(path.to_path_buf());
-                // StatusPage descriptions are Pango markup: escape the path.
                 imp.done_page
                     .set_description(Some(&glib::markup_escape_text(&path.display().to_string())));
             }
             Err(e) => {
                 tracing::error!("export failed: {e:#}");
-                win.show_error_toast(&format!("Export failed: {e:#}"));
+                win.show_toast(&format!("Export failed: {e:#}"));
             }
         }
-        // Re-derive the ready/locked UI (rows, combo) for a later "Export
-        // Again", then land on the transient success page. Navigating away
-        // and back re-runs refresh_state on map, resetting to ready/locked —
-        // the success screen is deliberately not persisted.
         self.refresh_state();
         if success {
             imp.state_stack.set_visible_child_name("done");
@@ -427,11 +375,6 @@ impl ExportPanel {
     }
 }
 
-/// The actual export work, run on the tokio runtime.
-///
-/// PLY prefers the live session snapshot and falls back to copying the
-/// newest checkpoint file; SPZ requires the live snapshot (the UI only
-/// offers it then, but the session may have published nothing yet).
 async fn run_export(
     format: Format,
     view: Option<SplatView>,
@@ -446,7 +389,6 @@ async fn run_export(
             og_train::export_ply_from(view.as_ref().expect("live implies Some"), &path).await
         }
         Format::Ply => {
-            // No splats in memory: copy the newest brush checkpoint.
             let newest = tokio::task::spawn_blocking(move || newest_checkpoint(&checkpoints_dir))
                 .await
                 .context("checkpoint scan task failed")?
@@ -466,8 +408,6 @@ async fn run_export(
             let raw = og_train::read_splats_from(&view)
                 .await
                 .context("no splats available to export yet")?;
-            // Gzip-compressing millions of splats is CPU-bound: keep it off
-            // the async workers.
             tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)
@@ -486,8 +426,6 @@ async fn run_export(
     }
 }
 
-/// Suggested destination file name: the project name with whitespace and
-/// path separators replaced, plus the format extension.
 fn suggested_file_name(project_name: &str, extension: &str) -> String {
     let sanitized: String = project_name
         .trim()
@@ -508,8 +446,6 @@ fn suggested_file_name(project_name: &str, extension: &str) -> String {
     format!("{stem}.{extension}")
 }
 
-/// The iteration number encoded in a brush checkpoint file name
-/// (`checkpoint_{iter}.ply`, per og-train's `apply_settings`).
 fn checkpoint_iter(file_name: &str) -> Option<u64> {
     file_name
         .strip_prefix("checkpoint_")?
@@ -518,8 +454,6 @@ fn checkpoint_iter(file_name: &str) -> Option<u64> {
         .ok()
 }
 
-/// The checkpoint file with the highest iteration number in `dir`, by file
-/// name (not mtime — a re-run may rewrite older iterations later).
 fn newest_checkpoint(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     entries
@@ -564,8 +498,6 @@ mod tests {
     #[test]
     fn newest_checkpoint_picks_highest_iteration_not_mtime() {
         let tmp = tempfile::tempdir().unwrap();
-        // Write the highest iteration FIRST so mtime order disagrees with
-        // iteration order.
         std::fs::write(tmp.path().join("checkpoint_30000.ply"), b"new").unwrap();
         std::fs::write(tmp.path().join("checkpoint_7000.ply"), b"old").unwrap();
         std::fs::write(tmp.path().join("notes.txt"), b"x").unwrap();

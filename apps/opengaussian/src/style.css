@@ -1,6 +1,3 @@
-/* App-wide styling: step-indicator pills, drag-and-drop hover highlight,
- * and the thumbnail fade-in animation. Loaded by App::startup. */
-
 .step-item {
   padding: 3px 10px;
   border-radius: 99px;

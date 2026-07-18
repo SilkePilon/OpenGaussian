@@ -1,20 +1,3 @@
-//! Sharpness scoring for frame selection: variance of the Laplacian
-//! response over a grayscale image. Higher variance means more edge
-//! energy, i.e. a sharper frame; blur flattens the Laplacian and drives
-//! the variance toward zero.
-
-/// Score the sharpness of an 8-bit grayscale image as the variance of
-/// its 3x3 Laplacian response (kernel `[0,1,0, 1,-4,1, 0,1,0]`),
-/// computed over interior pixels only (the 1-pixel border has no full
-/// neighborhood).
-///
-/// A perfectly flat image scores `0.0`; noise and edges raise the
-/// score, blur lowers it. Images smaller than 3x3 (no interior pixels)
-/// score `0.0`.
-///
-/// # Panics
-///
-/// Panics if `gray.len() != w * h`.
 pub fn variance_of_laplacian(gray: &[u8], w: u32, h: u32) -> f64 {
     let (w, h) = (w as usize, h as usize);
     assert_eq!(
@@ -26,7 +9,6 @@ pub fn variance_of_laplacian(gray: &[u8], w: u32, h: u32) -> f64 {
         return 0.0;
     }
 
-    // Welford's online algorithm: single pass, numerically stable.
     let mut count: f64 = 0.0;
     let mut mean: f64 = 0.0;
     let mut m2: f64 = 0.0;
@@ -53,7 +35,6 @@ pub fn variance_of_laplacian(gray: &[u8], w: u32, h: u32) -> f64 {
 mod tests {
     use super::variance_of_laplacian;
 
-    /// 3x3 box blur, ignoring the border (border pixels copied through).
     fn box_blur(src: &[u8], w: usize, h: usize) -> Vec<u8> {
         let mut out = src.to_vec();
         for y in 1..h - 1 {
@@ -82,7 +63,6 @@ mod tests {
         img
     }
 
-    /// Deterministic pseudo-random noise (xorshift), no rand dependency.
     fn noisy(base: u8, len: usize) -> Vec<u8> {
         let mut state: u32 = 0x1234_5678;
         (0..len)

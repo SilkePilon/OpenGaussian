@@ -1,9 +1,3 @@
-//! Recent-projects list: JSON at `glib::user_config_dir()/opengaussian/recent.json`.
-//!
-//! Most-recent-first, deduped by path, capped at [`MAX_RECENTS`]. A missing or
-//! corrupt file is treated as an empty list — the welcome screen must never
-//! crash over it.
-
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -15,8 +9,6 @@ pub struct RecentEntry {
     pub path: PathBuf,
 }
 
-/// Prepend `entry`, dropping any older entry with the same path and keeping at
-/// most [`MAX_RECENTS`] entries.
 pub fn push(mut entries: Vec<RecentEntry>, entry: RecentEntry) -> Vec<RecentEntry> {
     entries.retain(|e| e.path != entry.path);
     entries.insert(0, entry);
@@ -24,13 +16,11 @@ pub fn push(mut entries: Vec<RecentEntry>, entry: RecentEntry) -> Vec<RecentEntr
     entries
 }
 
-/// Drop any entry whose path is `path`.
 pub fn remove_path(mut entries: Vec<RecentEntry>, path: &Path) -> Vec<RecentEntry> {
     entries.retain(|e| e.path != path);
     entries
 }
 
-/// Load entries from `file`; missing or unparseable content yields an empty list.
 pub fn load_from(file: &Path) -> Vec<RecentEntry> {
     let Ok(raw) = std::fs::read_to_string(file) else {
         return Vec::new();
@@ -38,7 +28,6 @@ pub fn load_from(file: &Path) -> Vec<RecentEntry> {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-/// Write `entries` to `file` as pretty JSON, creating parent directories.
 pub fn save_to(file: &Path, entries: &[RecentEntry]) -> std::io::Result<()> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
@@ -47,19 +36,16 @@ pub fn save_to(file: &Path, entries: &[RecentEntry]) -> std::io::Result<()> {
     std::fs::write(file, json)
 }
 
-/// Path of the on-disk recents file for this user.
 pub fn recents_file() -> PathBuf {
     gtk4::glib::user_config_dir()
         .join("opengaussian")
         .join("recent.json")
 }
 
-/// Load the user's recents list (empty on any failure).
 pub fn load() -> Vec<RecentEntry> {
     load_from(&recents_file())
 }
 
-/// Record `entry` as the most recent project. Failures are logged, not fatal.
 pub fn add(entry: RecentEntry) {
     let file = recents_file();
     let entries = push(load_from(&file), entry);
@@ -68,7 +54,6 @@ pub fn add(entry: RecentEntry) {
     }
 }
 
-/// Remove any entry at `path` from the list. Failures are logged, not fatal.
 pub fn remove(path: &Path) {
     let file = recents_file();
     let entries = remove_path(load_from(&file), path);
@@ -126,7 +111,6 @@ mod tests {
         let list = vec![entry("A", "/a"), entry("B", "/b")];
         let list = remove_path(list, Path::new("/a"));
         assert_eq!(list, vec![entry("B", "/b")]);
-        // Removing an absent path is a no-op.
         let list = remove_path(list, Path::new("/nope"));
         assert_eq!(list, vec![entry("B", "/b")]);
     }

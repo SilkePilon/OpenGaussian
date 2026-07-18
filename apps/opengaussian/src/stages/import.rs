@@ -1,13 +1,3 @@
-//! Import stage panel: ingest photos, image folders, or a video into the
-//! project's `images/` directory via drag-and-drop or file dialogs.
-//!
-//! The og-io import calls are blocking, so they run on [`crate::runtime`]
-//! via `spawn_blocking`; results and video decode progress come back over a
-//! tokio mpsc channel drained with `glib::spawn_future_local` (the pattern
-//! used throughout the app). Thumbnails are decoded off-thread as raw pixel
-//! data (`gdk::Texture` construction is main-thread-only) and displayed in a
-//! `gtk::FlowBox`, capped at [`MAX_THUMBS`] with a "+N more" summary.
-
 use gtk::{gdk, gdk_pixbuf, gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
@@ -23,22 +13,15 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Displayed thumbnail edge in logical pixels (decoded at 2x for HiDPI).
 const THUMB_SIZE: i32 = 96;
-/// Cap on rendered thumbnails; the rest are summarized as "+N more".
 const MAX_THUMBS: usize = 200;
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm"];
 
-/// Events from a blocking import job back to the panel (main context).
 enum JobEvent {
-    /// Running count of decoded video frames (video import only).
     Progress(u32),
     Finished(Result<ImportReport, ImportError>),
 }
 
-/// A decoded thumbnail as raw pixel data. Built on a worker thread and
-/// turned into a `gdk::MemoryTexture` on the main thread, because GTK
-/// texture constructors assert the initialized main thread.
 struct Thumb {
     width: i32,
     height: i32,
@@ -47,8 +30,6 @@ struct Thumb {
     bytes: glib::Bytes,
 }
 
-/// Last-rendered listing: images dir + its sorted image files. Kept to skip
-/// redundant thumbnail reloads when the panel is re-shown unchanged.
 type LoadedListing = (PathBuf, Vec<PathBuf>);
 
 mod imp {
@@ -59,17 +40,13 @@ mod imp {
         pub add_images_btn: gtk::Button,
         pub add_video_btn: gtk::Button,
         pub count_label: gtk::Label,
-        /// Hidden unless an import is running; pulsed by a timer.
         pub progress: gtk::ProgressBar,
-        /// Two named children: "empty" (drop hint) and "grid" (thumbnails).
         pub content_switcher: gtk::Stack,
         pub flow: gtk::FlowBox,
         pub more_label: gtk::Label,
-        /// Skipped-file log, hidden unless the last import skipped files.
         pub skipped_expander: gtk::Expander,
         pub skipped_view: gtk::TextView,
         pub importing: Cell<bool>,
-        /// Bumped per thumbnail reload so stale in-flight loads are dropped.
         pub thumb_generation: Cell<u64>,
         pub loaded: RefCell<Option<LoadedListing>>,
     }
@@ -86,7 +63,6 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
 
-            // --- Header: add buttons + image count ---
             self.add_images_btn.set_child(Some(
                 &adw::ButtonContent::builder()
                     .icon_name("image-x-generic-symbolic")
@@ -111,7 +87,6 @@ mod imp {
             self.progress.set_visible(false);
             self.progress.set_show_text(true);
 
-            // --- Empty hint / thumbnail grid ---
             let empty = adw::StatusPage::builder()
                 .icon_name("folder-pictures-symbolic")
                 .title("No Images Yet")
@@ -149,7 +124,6 @@ mod imp {
             self.content_switcher.set_visible_child_name("empty");
             self.content_switcher.set_vexpand(true);
 
-            // --- Skipped-file log ---
             self.skipped_view.set_editable(false);
             self.skipped_view.set_cursor_visible(false);
             self.skipped_view.set_monospace(true);
@@ -176,7 +150,6 @@ mod imp {
             vbox.append(&self.skipped_expander);
             obj.set_child(Some(&vbox));
 
-            // --- Interactions ---
             self.add_images_btn.connect_clicked(clone!(
                 #[weak]
                 obj,
@@ -188,13 +161,8 @@ mod imp {
                 move |_| obj.add_video_flow()
             ));
 
-            // Refresh whenever the panel becomes visible (stage selected /
-            // project opened): cheap when the images dir is unchanged.
             obj.connect_map(|obj| obj.refresh_thumbnails(false));
 
-            // Drop target: a video file, image files, or image folders.
-            // While a drag hovers the panel, a dashed accent outline shows
-            // the drop will land here (see style.css `.drop-hover`).
             let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
             drop.connect_enter(clone!(
                 #[weak]
@@ -255,14 +223,10 @@ impl ImportPanel {
         Self::default()
     }
 
-    /// The ancestor [`crate::window::Window`], once this widget is rooted.
     fn window(&self) -> Option<crate::window::Window> {
         self.root().and_downcast()
     }
 
-    /// Route dropped paths: a single video file opens the extraction
-    /// dialog; anything else is treated as an image import, with folders
-    /// expanded to the supported images inside (sorted).
     fn handle_paths(&self, paths: Vec<PathBuf>) {
         let Some(win) = self.window() else { return };
         if self.imp().importing.get() {
@@ -288,7 +252,6 @@ impl ImportPanel {
         self.begin_images_import(sources);
     }
 
-    /// "Add Images…": multi-select file dialog filtered to image types.
     fn add_images_flow(&self) {
         let Some(win) = self.window() else { return };
         let filter = gtk::FileFilter::new();
@@ -299,7 +262,6 @@ impl ImportPanel {
         let dialog = file_dialog("Add Images", &filter);
         let panel = self.clone();
         glib::spawn_future_local(async move {
-            // Err covers dismissal as well as real failures; nothing to do.
             let Ok(files) = dialog.open_multiple_future(Some(&win)).await else {
                 return;
             };
@@ -314,8 +276,6 @@ impl ImportPanel {
         });
     }
 
-    /// "Add Video…": file dialog filtered to video types, then the
-    /// frame-extraction options dialog.
     fn add_video_flow(&self) {
         let Some(win) = self.window() else { return };
         let filter = gtk::FileFilter::new();
@@ -335,7 +295,6 @@ impl ImportPanel {
         });
     }
 
-    /// Frame-extraction options: sampling interval + sharpness selection.
     fn video_options_flow(&self, video: PathBuf) {
         let Some(win) = self.window() else { return };
 
@@ -374,8 +333,6 @@ impl ImportPanel {
             let every_nth = spin.value() as u32;
             let opts = ExtractOptions {
                 every_nth,
-                // The switch enables per-window sharpness scoring; the
-                // window is the sampling interval itself.
                 sharpness_window: if sharp.is_active() { every_nth } else { 0 },
             };
             panel.begin_video_import(video, opts);
@@ -394,13 +351,6 @@ impl ImportPanel {
         });
     }
 
-    /// Common import entry: confirm replacement when the images dir is
-    /// non-empty, then run `work` on the blocking pool.
-    ///
-    /// `import_images`/`extract_frames` always restart numbering at
-    /// `frame_00001` and would overwrite existing frames out of order, so
-    /// v1 never merges into a non-empty images dir: the user confirms a
-    /// destructive full replacement and the dir is cleared first.
     fn start_import<W>(&self, source: &'static str, label: &'static str, work: W)
     where
         W: FnOnce(&Path, &mut dyn FnMut(u32)) -> Result<ImportReport, ImportError> + Send + 'static,
@@ -412,8 +362,6 @@ impl ImportPanel {
             return;
         }
         let images_dir = project.borrow().images_dir();
-        // Count only images: the confirmation dialog talks about images,
-        // and stray non-image files alone are not worth a scary prompt.
         let existing = list_images(&images_dir).len();
 
         let panel = self.clone();
@@ -439,8 +387,6 @@ impl ImportPanel {
         });
     }
 
-    /// Run `work` on the blocking pool with progress + completion events
-    /// drained back onto the main context.
     fn run_import<W>(&self, source: &'static str, label: &str, clear_first: bool, work: W)
     where
         W: FnOnce(&Path, &mut dyn FnMut(u32)) -> Result<ImportReport, ImportError> + Send + 'static,
@@ -458,8 +404,6 @@ impl ImportPanel {
         imp.progress.set_visible(true);
         win.set_stage_status(Stage::Import, &StageStatus::Running);
 
-        // Total frame/file count is unknown up front, so the bar pulses on
-        // a timer for as long as the job runs.
         let weak = self.downgrade();
         glib::timeout_add_local(Duration::from_millis(120), move || match weak.upgrade() {
             Some(panel) if panel.imp().importing.get() => {
@@ -477,7 +421,6 @@ impl ImportPanel {
                 }
                 let progress_tx = tx.clone();
                 let mut progress = move |n: u32| {
-                    // Throttle: decode can run at hundreds of fps.
                     if n == 1 || n.is_multiple_of(25) {
                         let _ = progress_tx.send(JobEvent::Progress(n));
                     }
@@ -507,8 +450,6 @@ impl ImportPanel {
         });
     }
 
-    /// Back on the main context: report the outcome, persist the project
-    /// state, and refresh the sidebar + thumbnails.
     fn finish_import(
         &self,
         source: &'static str,
@@ -526,7 +467,7 @@ impl ImportPanel {
             Ok(report) => report,
             Err(e) => {
                 tracing::error!("import failed: {e}");
-                win.show_error_toast(&format!("Import failed: {e}"));
+                win.show_toast(&format!("Import failed: {e}"));
                 if cleared {
                     self.reset_import_meta(&win);
                     self.refresh_thumbnails(true);
@@ -539,16 +480,14 @@ impl ImportPanel {
         self.show_skipped(&report.skipped);
 
         if report.imported == 0 {
-            // All sources were skipped (e.g. every file unsupported):
-            // explain why instead of silently doing nothing.
-            win.show_error_toast(&format!(
+            win.show_toast(&format!(
                 "Nothing imported — {} file(s) skipped (see the skipped-files log)",
                 report.skipped.len()
             ));
             if cleared {
                 self.reset_import_meta(&win);
             }
-            win.refresh_stage_statuses(); // clear the transient Running state
+            win.refresh_stage_statuses();
             self.refresh_thumbnails(true);
             return;
         }
@@ -564,7 +503,7 @@ impl ImportPanel {
             if let Err(e) = p.save() {
                 tracing::error!("project save failed: {e}");
                 drop(p);
-                win.show_error_toast(&format!("Could not save project: {e}"));
+                win.show_toast(&format!("Could not save project: {e}"));
             }
         }
         win.refresh_stage_statuses();
@@ -587,9 +526,6 @@ impl ImportPanel {
         self.refresh_thumbnails(true);
     }
 
-    /// The images dir was cleared but the import produced nothing: persist
-    /// that reality (count 0, no source) so Import does not stay Done —
-    /// and Poses unlocked — against a dataset that no longer exists.
     fn reset_import_meta(&self, win: &crate::window::Window) {
         let Some(project) = win.project() else { return };
         let mut p = project.borrow_mut();
@@ -598,11 +534,10 @@ impl ImportPanel {
         if let Err(e) = p.save() {
             tracing::error!("project save failed: {e}");
             drop(p);
-            win.show_error_toast(&format!("Could not save project: {e}"));
+            win.show_toast(&format!("Could not save project: {e}"));
         }
     }
 
-    /// Populate (or hide) the skipped-files log and warn each skip.
     fn show_skipped(&self, skipped: &[(PathBuf, String)]) {
         let imp = self.imp();
         if skipped.is_empty() {
@@ -624,9 +559,6 @@ impl ImportPanel {
         imp.skipped_expander.set_visible(true);
     }
 
-    /// Re-list the images dir and rebuild the thumbnail grid. `force`
-    /// skips the unchanged-listing shortcut (used right after an import).
-    /// Decoding happens on the blocking pool; textures stream in lazily.
     fn refresh_thumbnails(&self, force: bool) {
         let imp = self.imp();
         let Some(project) = self.window().and_then(|w| w.project()) else {
@@ -668,8 +600,6 @@ impl ImportPanel {
         let to_load: Vec<PathBuf> = files[..shown].to_vec();
         crate::runtime().spawn_blocking(move || {
             for path in to_load {
-                // Scaled decode keeps memory bounded (a full-size texture
-                // per photo would be tens of MB each).
                 let edge = THUMB_SIZE * 2;
                 match gdk_pixbuf::Pixbuf::from_file_at_scale(&path, edge, edge, true) {
                     Ok(pixbuf) => {
@@ -681,7 +611,7 @@ impl ImportPanel {
                             bytes: pixbuf.read_pixel_bytes(),
                         };
                         if tx.send(thumb).is_err() {
-                            return; // Panel is gone or reloaded.
+                            return;
                         }
                     }
                     Err(e) => {
@@ -697,7 +627,7 @@ impl ImportPanel {
                 let Some(panel) = weak.upgrade() else { break };
                 let imp = panel.imp();
                 if imp.thumb_generation.get() != generation {
-                    break; // A newer reload superseded this one.
+                    break;
                 }
                 let format = if thumb.has_alpha {
                     gdk::MemoryFormat::R8g8b8a8
@@ -716,14 +646,13 @@ impl ImportPanel {
                 picture.set_content_fit(gtk::ContentFit::Cover);
                 picture.set_overflow(gtk::Overflow::Hidden);
                 picture.add_css_class("card");
-                picture.add_css_class("thumb-in"); // fade-in (style.css)
+                picture.add_css_class("thumb-in");
                 imp.flow.insert(&picture, -1);
             }
         });
     }
 }
 
-/// A single-filter [`gtk::FileDialog`].
 fn file_dialog(title: &str, filter: &gtk::FileFilter) -> gtk::FileDialog {
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(filter);
@@ -744,7 +673,6 @@ fn is_video(path: &Path) -> bool {
     path.is_file() && has_extension(path, VIDEO_EXTENSIONS)
 }
 
-/// Supported image files directly inside `dir`, sorted by path.
 fn list_images(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -758,7 +686,6 @@ fn list_images(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Delete everything inside `dir` (but not `dir` itself).
 fn clear_dir(dir: &Path) -> Result<(), ImportError> {
     if !dir.exists() {
         return Ok(());

@@ -1,6 +1,3 @@
-//! Pipeline stage state machine: derives each stage's status from project
-//! state, with explicit overrides for running/done/failed transitions.
-
 use crate::project::Project;
 use std::fmt;
 
@@ -50,11 +47,7 @@ pub enum StageStatus {
 
 #[derive(Debug, Clone)]
 pub struct Pipeline {
-    /// Explicit status set by `set_running`/`set_done`/`set_failed`; when
-    /// present it overrides the derived `Blocked`/`Ready`/`Done` status for
-    /// that stage.
     overrides: [Option<StageStatus>; 4],
-    /// Done-ness derived from project state at construction time.
     derived_done: [bool; 4],
 }
 
@@ -91,9 +84,6 @@ impl Pipeline {
         }
     }
 
-    /// The first stage that is not `Done` — where the wizard should resume.
-    /// Export never derives `Done`, so it is the fallback when everything
-    /// upstream is finished.
     pub fn first_pending(&self) -> Stage {
         Stage::all()
             .into_iter()
@@ -181,7 +171,6 @@ mod tests {
         p.meta.import.image_count = 10;
         let mut pl = Pipeline::from_project(&p);
         pl.set_running(Stage::Poses);
-        // A running (not Done) stage is still the pending one.
         assert_eq!(pl.first_pending(), Stage::Poses);
     }
 }

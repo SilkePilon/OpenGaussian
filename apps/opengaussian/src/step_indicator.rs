@@ -1,9 +1,3 @@
-//! Compact step indicator: one pill per pipeline stage (icon + name),
-//! shown as a second top bar on every wizard page. The pill for the page's
-//! own stage is accent-tinted ("current"), completed stages show a
-//! checkmark, and pending stages are dimmed. Purely informational — the
-//! flow stays linear with Back, so pills are not clickable.
-
 use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
@@ -13,7 +7,6 @@ use adw::subclass::prelude::*;
 use og_core::pipeline::Stage;
 use std::cell::RefCell;
 
-/// The symbolic icon representing `stage` while it is not yet done.
 fn stage_icon(stage: Stage) -> &'static str {
     match stage {
         Stage::Import => "folder-pictures-symbolic",
@@ -23,7 +16,6 @@ fn stage_icon(stage: Stage) -> &'static str {
     }
 }
 
-/// One pill's widgets, kept for state updates.
 pub struct Item {
     pill: gtk::Box,
     icon: gtk::Image,
@@ -84,7 +76,6 @@ glib::wrapper! {
 }
 
 impl StepIndicator {
-    /// An indicator whose "current" pill is `current` (the page's stage).
     pub fn new(current: Stage) -> Self {
         let this: Self = glib::Object::new();
         for item in this.imp().items.borrow().iter() {
@@ -95,7 +86,6 @@ impl StepIndicator {
         this
     }
 
-    /// Mark one stage's pill done (checkmark, success tint) or not.
     pub fn set_done(&self, stage: Stage, done: bool) {
         for item in self.imp().items.borrow().iter() {
             if item.stage != stage {

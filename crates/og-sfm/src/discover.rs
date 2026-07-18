@@ -1,20 +1,3 @@
-//! Locates the COLMAP and GLOMAP executables.
-//!
-//! Discovery order (first match wins; both binaries must come from the
-//! same source):
-//!
-//! 1. `$OPENGAUSSIAN_SFM_DIR` — a directory containing the binaries either
-//!    under `bin/` (`$DIR/bin/colmap`) or directly (`$DIR/colmap`). When
-//!    this variable is set it is authoritative: if the binaries are not
-//!    there, discovery fails rather than falling through.
-//! 2. `<exe_dir>/../vendor/sfm/bin` — packaged builds shipping a vendor
-//!    tree next to the executable.
-//! 3. A `vendor/sfm/bin` directory found by walking up the ancestors of
-//!    the current working directory, then of the executable's directory
-//!    (covers the local dev loop after `scripts/fetch-sfm.sh`).
-//! 4. `$PATH` — a which-style scan of each `PATH` entry; both binaries
-//!    must resolve from `PATH` (possibly different entries).
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -23,8 +6,6 @@ use crate::{SfmBinaries, SfmError};
 const COLMAP: &str = "colmap";
 const GLOMAP: &str = "glomap";
 
-/// Find the `colmap` and `glomap` executables using the documented
-/// discovery order.
 pub fn find_binaries() -> Result<SfmBinaries, SfmError> {
     let ctx = DiscoveryContext {
         env_dir: std::env::var_os("OPENGAUSSIAN_SFM_DIR").map(PathBuf::from),
@@ -37,8 +18,6 @@ pub fn find_binaries() -> Result<SfmBinaries, SfmError> {
     find_in(&ctx)
 }
 
-/// Inputs to discovery, split out from the process environment so the
-/// lookup logic is deterministic and testable.
 struct DiscoveryContext {
     env_dir: Option<PathBuf>,
     exe_dir: Option<PathBuf>,
@@ -47,7 +26,6 @@ struct DiscoveryContext {
 }
 
 fn find_in(ctx: &DiscoveryContext) -> Result<SfmBinaries, SfmError> {
-    // 1. Explicit override: authoritative when set.
     if let Some(dir) = &ctx.env_dir {
         return pair_in_dir(&dir.join("bin"))
             .or_else(|| pair_in_dir(dir))
@@ -62,7 +40,6 @@ fn find_in(ctx: &DiscoveryContext) -> Result<SfmBinaries, SfmError> {
             });
     }
 
-    // 2. Vendor tree next to the executable (packaged layout).
     if let Some(exe_dir) = &ctx.exe_dir
         && let Some(prefix) = exe_dir.parent()
         && let Some(bins) = pair_in_dir(&prefix.join("vendor/sfm/bin"))
@@ -70,8 +47,6 @@ fn find_in(ctx: &DiscoveryContext) -> Result<SfmBinaries, SfmError> {
         return Ok(bins);
     }
 
-    // 3. Workspace vendor tree: walk up from cwd, then from the exe dir
-    //    (which sits in <workspace>/target/... during development).
     for start in [&ctx.cwd, &ctx.exe_dir].into_iter().flatten() {
         for ancestor in start.ancestors() {
             if let Some(bins) = pair_in_dir(&ancestor.join("vendor/sfm/bin")) {
@@ -80,7 +55,6 @@ fn find_in(ctx: &DiscoveryContext) -> Result<SfmBinaries, SfmError> {
         }
     }
 
-    // 4. $PATH, which-style; both binaries must resolve.
     if let Some(path_var) = &ctx.path_var {
         let lookup = |name: &str| {
             std::env::split_paths(path_var)
@@ -95,7 +69,6 @@ fn find_in(ctx: &DiscoveryContext) -> Result<SfmBinaries, SfmError> {
     Err(SfmError::BinariesNotFound)
 }
 
-/// Both binaries in `dir`, executable — or `None`.
 fn pair_in_dir(dir: &Path) -> Option<SfmBinaries> {
     let colmap = dir.join(COLMAP);
     let glomap = dir.join(GLOMAP);
@@ -116,7 +89,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Create an executable stub file at `path` (parents included).
     fn make_exec(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
@@ -164,8 +136,6 @@ mod tests {
 
     #[test]
     fn env_dir_is_authoritative_when_set() {
-        // A valid vendor tree is reachable from cwd, but the explicitly
-        // set (empty) env dir must win and fail discovery.
         let vendor = tempfile::tempdir().unwrap();
         make_exec(&vendor.path().join("vendor/sfm/bin/colmap"));
         make_exec(&vendor.path().join("vendor/sfm/bin/glomap"));
@@ -208,7 +178,6 @@ mod tests {
 
     #[test]
     fn exe_relative_vendor_tree_is_found() {
-        // Packaged layout: <prefix>/bin/opengaussian + <prefix>/vendor/sfm/bin.
         let tmp = tempfile::tempdir().unwrap();
         make_exec(&tmp.path().join("vendor/sfm/bin/colmap"));
         make_exec(&tmp.path().join("vendor/sfm/bin/glomap"));
@@ -239,7 +208,6 @@ mod tests {
 
     #[test]
     fn workspace_vendor_tree_is_found_from_exe_ancestors() {
-        // Dev layout: exe lives in <workspace>/target/debug/deps.
         let tmp = tempfile::tempdir().unwrap();
         make_exec(&tmp.path().join("vendor/sfm/bin/colmap"));
         make_exec(&tmp.path().join("vendor/sfm/bin/glomap"));
@@ -299,8 +267,6 @@ mod tests {
         make_exec(&tmp.path().join("bin/colmap"));
         make_exec(&tmp.path().join("bin/glomap"));
 
-        // SAFETY: guarded by #[serial]; no other test thread touches the
-        // environment concurrently.
         unsafe { std::env::set_var("OPENGAUSSIAN_SFM_DIR", tmp.path()) };
         let result = find_binaries();
         unsafe { std::env::remove_var("OPENGAUSSIAN_SFM_DIR") };
@@ -315,7 +281,6 @@ mod tests {
     fn public_find_binaries_fails_on_empty_env_dir() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // SAFETY: guarded by #[serial].
         unsafe { std::env::set_var("OPENGAUSSIAN_SFM_DIR", tmp.path()) };
         let result = find_binaries();
         unsafe { std::env::remove_var("OPENGAUSSIAN_SFM_DIR") };

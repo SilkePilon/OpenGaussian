@@ -1,7 +1,3 @@
-//! Overlay geometry: sparse SfM points and camera frusta, plus the wgpu
-//! pipeline that draws them (1px point list + line list, alpha-over,
-//! depth-less).
-
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -9,8 +5,6 @@ use std::path::{Path, PathBuf};
 use glam::{Affine3A, Mat3, Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt as _;
 
-/// One colored point of the sparse-cloud overlay. `repr(C)` and Pod so slices
-/// upload directly as a wgpu vertex buffer (`pos` at offset 0, `color` at 12).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PointVertex {
@@ -18,17 +12,11 @@ pub struct PointVertex {
     pub color: [f32; 3],
 }
 
-/// Wireframe camera frustum: 8 line segments stored as 16 vertices
-/// (consecutive pairs). Lines 0-3 run apex -> far corner, lines 4-7 are the
-/// far rectangle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrustumLines {
     pub verts: [[f32; 3]; 16],
 }
 
-/// Build the wireframe frustum for a camera pose. `cam_pos`/`cam_rot` are the
-/// cam-to-world pose (brush convention: local `+Z` forward, `+Y` down); the
-/// far rectangle sits `scale` units along the view axis.
 pub fn frustum_lines(
     cam_pos: Vec3,
     cam_rot: Quat,
@@ -38,7 +26,6 @@ pub fn frustum_lines(
 ) -> FrustumLines {
     let hx = (fov_x / 2.0).tan() as f32 * scale;
     let hy = (fov_y / 2.0).tan() as f32 * scale;
-    // Far-plane corners in camera-local space (+Z forward), CCW.
     let corners = [
         Vec3::new(-hx, -hy, scale),
         Vec3::new(hx, -hy, scale),
@@ -65,8 +52,6 @@ pub fn frustum_lines(
     FrustumLines { verts }
 }
 
-/// Locate `<stem>.bin` or `<stem>.txt` inside `dir`. Returns the path and
-/// whether it is the binary variant.
 fn find_model_file(dir: &Path, stem: &str) -> anyhow::Result<(PathBuf, bool)> {
     let bin = dir.join(format!("{stem}.bin"));
     if bin.is_file() {
@@ -79,36 +64,20 @@ fn find_model_file(dir: &Path, stem: &str) -> anyhow::Result<(PathBuf, bool)> {
     anyhow::bail!("no {stem}.bin or {stem}.txt in {}", dir.to_string_lossy())
 }
 
-/// A loaded COLMAP sparse model, ready for the overlay.
 pub struct SparseScene {
     pub points: Vec<PointVertex>,
     pub frusta: Vec<FrustumLines>,
-    /// Estimated world up axis (zipnerf-style PCA over the camera centers,
-    /// see [`estimate_up`]) — the app's single orientation source for both
-    /// the overlay and the training view. Falls back to the mean camera
-    /// up, then to `-Y` (the typical COLMAP world orientation).
     pub up: Vec3,
-    /// A good orbit target: the per-axis median of the sparse points
-    /// (robust against COLMAP outlier points), or the camera centroid when
-    /// there are no points.
     pub center: Vec3,
-    /// A good orbit distance: the camera-position bounding-box diagonal
-    /// (floored to keep degenerate scenes usable).
     pub extent: f32,
 }
 
-/// Eigen-decomposition of a symmetric 3x3 matrix, eigenvalues descending
-/// with matching unit eigenvectors. Eigenvalues via Smith's trigonometric
-/// closed form; eigenvectors via the cross-product-of-rows method (Eberly,
-/// "A Robust Eigensolver for 3x3 Symmetric Matrices"), which stays exact
-/// for axis-aligned matrices where naive back-substitution degenerates.
 fn symmetric_eigen3(a: Mat3) -> [(f32, Vec3); 3] {
     let diag = Vec3::new(a.col(0).x, a.col(1).y, a.col(2).z);
-    let off = Vec3::new(a.col(1).x, a.col(2).x, a.col(2).y); // a01, a02, a12
+    let off = Vec3::new(a.col(1).x, a.col(2).x, a.col(2).y);
     let p1 = off.length_squared();
     let scale = diag.abs().max_element().max(off.abs().max_element());
 
-    // (Near-)diagonal: the eigenpairs are the diagonal entries and axes.
     let mut pairs: [(f32, Vec3); 3] = if p1 <= (scale * 1e-6).powi(2) {
         [(diag.x, Vec3::X), (diag.y, Vec3::Y), (diag.z, Vec3::Z)]
     } else {
@@ -122,8 +91,6 @@ fn symmetric_eigen3(a: Mat3) -> [(f32, Vec3); 3] {
         let l2 = q + 2.0 * p * (phi + 2.0 * std::f32::consts::FRAC_PI_3 * 2.0).cos();
         let l1 = 3.0 * q - l0 - l2;
 
-        // Eigenvector for λ: the largest cross product of two rows of
-        // (A - λI) is orthogonal to both, i.e. spans the null space.
         let eigenvector = |l: f32| -> Vec3 {
             let m = a - Mat3::from_diagonal(Vec3::splat(l));
             let rows = [
@@ -150,8 +117,6 @@ fn symmetric_eigen3(a: Mat3) -> [(f32, Vec3); 3] {
     };
     pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    // Repair degenerate vectors (repeated eigenvalues): complete an
-    // orthonormal frame from the well-defined ones.
     for i in 0..3 {
         if pairs[i].1.length_squared() < 0.5 {
             let (a, b) = (pairs[(i + 1) % 3].1, pairs[(i + 2) % 3].1);
@@ -165,22 +130,12 @@ fn symmetric_eigen3(a: Mat3) -> [(f32, Vec3); 3] {
     pairs
 }
 
-/// Estimate the scene's world up axis from cam-to-world poses.
-///
-/// Follows brush-dataset's `Dataset::estimate_up` (itself based on
-/// zipnerf's `transform_poses_pca`): PCA of the camera centers, smallest
-/// principal component as the up candidate, sign fixed so the cameras'
-/// image-down axes agree — but with a numerically robust eigensolver
-/// (brush's Gaussian-elimination one assumes the eigenvector has a `z`
-/// component and returns garbage for axis-aligned scenes). Returns `None`
-/// when the estimate degenerates (too few/collinear cameras).
 fn estimate_up(poses: &[(Vec3, Quat)]) -> Option<Vec3> {
     if poses.len() < 2 {
         return None;
     }
     let mean_t = poses.iter().map(|(t, _)| *t).sum::<Vec3>() / poses.len() as f32;
 
-    // 3x3 covariance of the camera centers.
     let cov = poses
         .iter()
         .map(|(t, _)| *t - mean_t)
@@ -205,21 +160,15 @@ fn estimate_up(poses: &[(Vec3, Quat)]) -> Option<Vec3> {
         let c2w = Mat4::from_rotation_translation(*quat, *pos);
         y_axis_z += transform.mul_mat4(&c2w).col(1).z;
     }
-    // Flip the frame if the cameras' image-down axes ended up negative.
     if y_axis_z < 0.0 {
         transform = Mat4::from_scale(Vec3::new(1.0, -1.0, -1.0)).mul_mat4(&transform);
     }
 
-    // The flip put the cameras' image-down axes on aligned +Z, so world up
-    // (in original coordinates) is the aligned frame's -Z row. (brush's
-    // port negates only the x/y components here — a sign bug that flips
-    // scenes whose up has a dominant z component.)
     let up = -Vec3::new(transform.col(0).z, transform.col(1).z, transform.col(2).z);
     let up = up.normalize_or_zero();
     (up != Vec3::ZERO && up.is_finite()).then_some(up)
 }
 
-/// Per-axis median of `values` (mutates order). Robust scene center.
 fn median_point(mut xs: Vec<f32>, mut ys: Vec<f32>, mut zs: Vec<f32>) -> Vec3 {
     let mid = |v: &mut Vec<f32>| {
         let m = v.len() / 2;
@@ -228,18 +177,11 @@ fn median_point(mut xs: Vec<f32>, mut ys: Vec<f32>, mut zs: Vec<f32>) -> Vec3 {
     Vec3::new(mid(&mut xs), mid(&mut ys), mid(&mut zs))
 }
 
-/// Load a COLMAP sparse model directory (`sparse/0`, binary or text) into
-/// overlay geometry: one [`PointVertex`] per 3D point (RGB from COLMAP) and
-/// one [`FrustumLines`] per registered image, plus an estimated scene up
-/// axis. COLMAP stores world-to-cam poses; they are inverted to
-/// cam-to-world for frustum placement.
 pub fn load_sparse(sparse0: &Path) -> anyhow::Result<SparseScene> {
     let (points_path, points_bin) = find_model_file(sparse0, "points3D")?;
     let (images_path, images_bin) = find_model_file(sparse0, "images")?;
     let (cameras_path, cameras_bin) = find_model_file(sparse0, "cameras")?;
 
-    // colmap-reader's API is async but never suspends on an in-memory
-    // cursor, so a local block_on keeps this function synchronous.
     let points3d = pollster::block_on(colmap_reader::read_points3d(
         Cursor::new(std::fs::read(&points_path)?),
         points_bin,
@@ -264,7 +206,6 @@ pub fn load_sparse(sparse0: &Path) -> anyhow::Result<SparseScene> {
         })
         .collect::<Vec<_>>();
 
-    // COLMAP image poses are world-to-cam; invert for frustum placement.
     let poses = images
         .iter()
         .filter_map(|img| {
@@ -278,19 +219,13 @@ pub fn load_sparse(sparse0: &Path) -> anyhow::Result<SparseScene> {
         })
         .collect::<Vec<_>>();
 
-    // Frustum size that reads well at scene scale: a fraction of the camera
-    // cloud's bounding-box diagonal, with a floor for degenerate cases.
-    let scale = if poses.len() >= 2 {
+    let pose_span = (poses.len() >= 2).then(|| {
         let min = poses.iter().fold(Vec3::MAX, |m, p| m.min(p.0));
         let max = poses.iter().fold(Vec3::MIN, |m, p| m.max(p.0));
-        (0.05 * (max - min).length()).max(0.05)
-    } else {
-        0.3
-    };
+        (max - min).length()
+    });
+    let scale = pose_span.map_or(0.3, |span| (0.05 * span).max(0.05));
 
-    // Scene up: brush's PCA estimate, with the mean camera up (camera
-    // local +Y is image-down in the COLMAP/brush convention) and finally
-    // -Y as fallbacks for degenerate pose sets.
     let pose_frames: Vec<(Vec3, Quat)> =
         poses.iter().map(|(pos, rot, _, _)| (*pos, *rot)).collect();
     let up = estimate_up(&pose_frames).unwrap_or_else(|| {
@@ -303,8 +238,6 @@ pub fn load_sparse(sparse0: &Path) -> anyhow::Result<SparseScene> {
         }
     });
 
-    // Orbit framing: point-cloud median as the target (robust against
-    // COLMAP outlier points), camera bbox diagonal as the distance.
     let center = if points.is_empty() {
         pose_frames.iter().map(|(t, _)| *t).sum::<Vec3>() / (pose_frames.len().max(1) as f32)
     } else {
@@ -314,13 +247,7 @@ pub fn load_sparse(sparse0: &Path) -> anyhow::Result<SparseScene> {
             points.iter().map(|p| p.pos[2]).collect(),
         )
     };
-    let extent = if poses.len() >= 2 {
-        let min = poses.iter().fold(Vec3::MAX, |m, p| m.min(p.0));
-        let max = poses.iter().fold(Vec3::MIN, |m, p| m.max(p.0));
-        (max - min).length().max(0.5)
-    } else {
-        5.0
-    };
+    let extent = pose_span.map_or(5.0, |span| span.max(0.5));
 
     let frusta = poses
         .into_iter()
@@ -336,12 +263,8 @@ pub fn load_sparse(sparse0: &Path) -> anyhow::Result<SparseScene> {
     })
 }
 
-/// Frusta are drawn in white.
 const FRUSTUM_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
 
-/// wgpu pipelines for the overlay: 1px points (`PointList`) and frustum
-/// wireframes (`LineList`), sharing one shader and a `view_proj` uniform.
-/// No depth buffer; fragments alpha-blend over the existing target.
 pub(crate) struct OverlayPipeline {
     point_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
@@ -431,8 +354,6 @@ impl OverlayPipeline {
         }
     }
 
-    /// Queue the uniform update and record point/line draws into `pass`.
-    /// Vertex buffers are transient; the pass keeps them alive internally.
     pub(crate) fn draw(
         &self,
         device: &wgpu::Device,
@@ -496,15 +417,13 @@ mod tests {
 
     #[test]
     fn frustum_lines_identity_pose_90_degrees() {
-        let fov = std::f64::consts::FRAC_PI_2; // tan(45 deg) = 1
+        let fov = std::f64::consts::FRAC_PI_2;
         let scale = 2.0;
         let f = frustum_lines(Vec3::ZERO, Quat::IDENTITY, fov, fov, scale);
 
-        // Lines 0-3 start at the apex (camera position).
         for i in 0..4 {
             assert_eq!(f.verts[2 * i], [0.0, 0.0, 0.0], "line {i} apex");
         }
-        // All four far corners at (+/-scale, +/-scale, scale) are present.
         for corner in [
             [-scale, -scale, scale],
             [scale, -scale, scale],
@@ -513,8 +432,6 @@ mod tests {
         ] {
             assert!(has_vert(&f, corner), "missing corner {corner:?}");
         }
-        // The far-rectangle lines (4-7) all lie in the z = scale plane and
-        // have axis-aligned unit direction (edges, not diagonals).
         for i in 4..8 {
             let a = Vec3::from(f.verts[2 * i]);
             let b = Vec3::from(f.verts[2 * i + 1]);
@@ -527,8 +444,6 @@ mod tests {
         }
     }
 
-    /// Text-format COLMAP sparse model: one pinhole camera, one image posed
-    /// at world-to-cam (identity rotation, t = (1,2,3)), one red point.
     #[test]
     fn load_sparse_reads_points_and_frusta() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -551,8 +466,6 @@ mod tests {
         let scene = load_sparse(dir.path()).expect("load_sparse");
         let (points, frusta) = (scene.points, scene.frusta);
 
-        // Identity world-to-cam rotation: the camera's world up is local
-        // -Y, so the estimated scene up is -Y exactly.
         assert!(scene.up.distance(Vec3::NEG_Y) < EPS, "up = {}", scene.up);
 
         assert_eq!(points.len(), 1);
@@ -563,34 +476,23 @@ mod tests {
             points[0].color
         );
 
-        // World-to-cam (I, t) inverts to cam-to-world (I, -t): the frustum
-        // apex (camera center) is -t.
         assert_eq!(frusta.len(), 1);
         assert!(
             Vec3::from(frusta[0].verts[0]).distance(Vec3::new(-1.0, -2.0, -3.0)) < EPS,
             "apex = {:?}",
             frusta[0].verts[0]
         );
-        // fov_x = 2 atan(640 / (2*320)) = 90 deg; far corners offset by
-        // +/- scale in x at z = -3 + scale.
         let apex = Vec3::from(frusta[0].verts[0]);
         let corner = Vec3::from(frusta[0].verts[1]);
         let d = corner - apex;
         assert!((d.x.abs() - d.z.abs()).abs() < EPS, "corner offset {d}");
     }
 
-    /// Cameras on an elliptical ring (distinct principal components — a
-    /// perfect circle makes the top-two eigenvalues equal and the solver
-    /// degenerate), level with the world `up` plane, all looking at the
-    /// origin with image-down = `-up`.
     fn ring_poses(up: Vec3) -> Vec<(Vec3, Quat)> {
         let frame = Quat::from_rotation_arc(Vec3::NEG_Y, up);
         (0..12)
             .map(|i| {
                 let theta = i as f32 / 12.0 * std::f32::consts::TAU;
-                // Elliptical with slight height jitter: exact zeros in the
-                // covariance trip the closed-form eigen solver, and real
-                // captures never produce them.
                 let pos = frame
                     * Vec3::new(
                         3.0 * theta.cos(),
@@ -598,7 +500,7 @@ mod tests {
                         1.7 * theta.sin(),
                     );
                 let forward = (-pos).normalize();
-                let down = -up; // image-down = opposite the scene up
+                let down = -up;
                 let right = down.cross(forward).normalize();
                 let rot = Quat::from_mat3(&Mat3::from_cols(right, down, forward)).normalize();
                 (pos, rot)
@@ -620,13 +522,11 @@ mod tests {
 
     #[test]
     fn symmetric_eigen3_handles_diagonal_and_dense_matrices() {
-        // Axis-aligned (the case brush's solver mishandles).
         let pairs = symmetric_eigen3(Mat3::from_diagonal(Vec3::new(54.0, 0.0024, 17.34)));
         assert!((pairs[0].0 - 54.0).abs() < 1e-3);
         assert!(pairs[0].1.abs().distance(Vec3::X) < 1e-3, "{}", pairs[0].1);
         assert!(pairs[2].1.abs().distance(Vec3::Y) < 1e-3, "{}", pairs[2].1);
 
-        // Dense: rotate a known diagonal and check invariants A v = λ v.
         let q = Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0).normalize(), 0.8);
         let r = Mat3::from_quat(q);
         let a = r * Mat3::from_diagonal(Vec3::new(9.0, 4.0, 1.0)) * r.transpose();
@@ -649,7 +549,6 @@ mod tests {
             vec![5.0, 6.0, 7.0, -999.0],
             vec![0.0, 0.0, 0.0, 0.0],
         );
-        // Upper median of 4 values; the outlier never wins.
         assert_eq!(m, Vec3::new(3.0, 6.0, 0.0));
     }
 
@@ -663,11 +562,9 @@ mod tests {
     fn frustum_lines_applies_pose() {
         let fov = std::f64::consts::FRAC_PI_2;
         let pos = Vec3::new(1.0, 2.0, 3.0);
-        // 180 degrees around Y: forward becomes -Z.
         let rot = Quat::from_rotation_y(std::f32::consts::PI);
         let f = frustum_lines(pos, rot, fov, fov, 1.0);
         assert!(Vec3::from(f.verts[0]).distance(pos) < EPS);
-        // Far plane center moved to pos + (0,0,-1): corners have z = 2.
         for i in 4..8 {
             assert!((f.verts[2 * i][2] - 2.0).abs() < EPS);
         }

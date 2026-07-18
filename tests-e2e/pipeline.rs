@@ -1,16 +1,3 @@
-//! Full-pipeline end-to-end test: import → SfM (COLMAP + GLOMAP) → training
-//! (brush, GPU) → PLY + SPZ export.
-//!
-//! Requires a working GPU, the bundled SfM binaries (`scripts/fetch-sfm.sh`),
-//! and a real-photo dataset directory containing an `images/` folder,
-//! pointed to by `OPENGAUSSIAN_TEST_DATASET` (`scripts/fetch-test-dataset.sh`
-//! provides one). Run with:
-//!
-//! ```sh
-//! OPENGAUSSIAN_TEST_DATASET=$PWD/vendor/testdata/kitchen \
-//!     cargo test -p tests-e2e -- --ignored --nocapture
-//! ```
-
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -20,24 +7,14 @@ use og_train::{TrainEvent, TrainSession, TrainSettings};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Training length. On the bundled 30-image mipnerf360-kitchen subset the
-/// eval PSNR is ~16.9 dB at 250 steps, ~19.1 dB at 500, and ~24.2 dB at
-/// 2000, so 2000 steps clears the floor below with a comfortable margin
-/// while still training in well under a minute on a midrange GPU.
 const TOTAL_STEPS: u32 = 2000;
-/// The final eval of the run must clear this.
 const PSNR_FLOOR: f32 = 18.0;
-/// Wall-clock budget for the training phase.
 const TRAIN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// Wall-clock budget for the SfM phase (CPU COLMAP + GLOMAP on ~30 images).
 const SFM_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[tokio::test]
 #[ignore = "requires a GPU, vendor/sfm binaries, and OPENGAUSSIAN_TEST_DATASET"]
 async fn full_pipeline_import_sfm_train_export() {
-    // Also forwards `log` records (e.g. cubecl's "Created wgpu compute
-    // server on device ..." adapter line) via tracing-log; run with
-    // RUST_LOG=info to see which GPU burn picked.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
@@ -56,7 +33,6 @@ async fn full_pipeline_import_sfm_train_export() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let project = Project::create(&tmp.path().join("e2e"), "e2e").expect("Project::create");
 
-    // ---- Stage 1: import ------------------------------------------------
     let t0 = Instant::now();
     let mut sources: Vec<PathBuf> = std::fs::read_dir(&dataset_images)
         .expect("reading dataset images dir")
@@ -77,7 +53,6 @@ async fn full_pipeline_import_sfm_train_export() {
         report.imported
     );
 
-    // ---- Stage 2: SfM ----------------------------------------------------
     let bins = og_sfm::discover::find_binaries()
         .expect("SfM binaries not found; run scripts/fetch-sfm.sh");
     let (tx, mut rx) = mpsc::channel::<SfmEvent>(256);
@@ -131,7 +106,6 @@ async fn full_pipeline_import_sfm_train_export() {
         result.total
     );
 
-    // ---- Stage 3: training -----------------------------------------------
     og_train::burn_init_setup().await;
 
     let settings = TrainSettings {
@@ -144,8 +118,6 @@ async fn full_pipeline_import_sfm_train_export() {
     let mut session = TrainSession::start(project.dir.clone(), settings);
     let mut events = session.events();
 
-    // brush batches Step events (one per handful of iterations), so track
-    // the reported iteration counter rather than counting events.
     let mut last_iter = 0u32;
     let mut evals: Vec<(u32, f32, f32)> = Vec::new();
     let mut done = false;
@@ -191,7 +163,6 @@ async fn full_pipeline_import_sfm_train_export() {
         "final eval @{final_iter} PSNR {final_psnr:.2} below floor {PSNR_FLOOR}"
     );
 
-    // ---- Stage 4: export ---------------------------------------------------
     let t0 = Instant::now();
     let ply_path = project.dir.join("export").join("splats.ply");
     session

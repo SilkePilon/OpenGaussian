@@ -1,5 +1,3 @@
-//! `adw::Application` subclass: creates the main window on activate.
-
 use gtk::{gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
@@ -24,8 +22,6 @@ mod imp {
     impl ApplicationImpl for App {
         fn startup(&self) {
             self.parent_startup();
-            // App-wide CSS: step-indicator pills, drop-hover highlight,
-            // thumbnail fade-in (see style.css).
             let provider = gtk::CssProvider::new();
             provider.load_from_string(include_str!("style.css"));
             if let Some(display) = gtk::gdk::Display::default() {
@@ -40,8 +36,6 @@ mod imp {
         fn activate(&self) {
             self.parent_activate();
             use adw::prelude::*;
-            // One window per process: the viewport owns the process-wide
-            // Viewer/burn device, which must not be created twice.
             if let Some(window) = self.obj().active_window() {
                 window.present();
                 return;

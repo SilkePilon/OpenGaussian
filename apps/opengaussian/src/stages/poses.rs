@@ -1,15 +1,3 @@
-//! Poses stage panel: recover camera poses by running the bundled
-//! COLMAP + GLOMAP pipeline (`og_sfm::runner::run_sfm`) over the imported
-//! images, with live phase/progress feedback and a raw subprocess log.
-//!
-//! `run_sfm` is async (subprocess piping), so it runs on [`crate::runtime`]
-//! via `spawn`; [`og_sfm::SfmEvent`]s and the final result come back over
-//! tokio mpsc channels drained with `glib::spawn_future_local` (the pattern
-//! used throughout the app). Cancellation is cooperative through a
-//! [`CancellationToken`] fired by the Cancel button. On success the sparse
-//! model is loaded off-thread with [`og_viewer::load_sparse`] and shown in
-//! the shared viewport via [`crate::window::Window::refresh_scene_overlay`].
-
 use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
@@ -24,21 +12,15 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// Cap on retained log lines; the oldest are dropped beyond this so a long
-/// exhaustive-matching run cannot grow the text buffer without bound.
 const MAX_LOG_LINES: i32 = 5000;
-/// Name of the end-of-log [`gtk::TextMark`] used for autoscroll.
 const LOG_END_MARK: &str = "log-end";
-/// A run counts as degraded (warning banner) below this registration ratio.
 const WARN_RATIO: f64 = 0.8;
 
-/// Events from a running SfM job back to the panel (main context).
 enum RunEvent {
     Sfm(SfmEvent),
     Finished(Result<SfmResult, SfmError>),
 }
 
-/// The SfM phases in pipeline order, with their checklist row titles.
 const PHASES: [(SfmPhase, &str); 3] = [
     (SfmPhase::Features, "Extract features"),
     (SfmPhase::Matching, "Match features"),
@@ -52,7 +34,6 @@ fn phase_index(phase: SfmPhase) -> usize {
         .expect("phase is always in PHASES")
 }
 
-/// Display state of one checklist row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhaseUi {
     Pending,
@@ -60,8 +41,6 @@ enum PhaseUi {
     Done,
 }
 
-/// Row states when `active` is running (`active == PHASES.len()` marks the
-/// whole pipeline finished).
 fn phase_ui_states(active: usize) -> [PhaseUi; PHASES.len()] {
     std::array::from_fn(|i| match i.cmp(&active) {
         std::cmp::Ordering::Less => PhaseUi::Done,
@@ -70,7 +49,6 @@ fn phase_ui_states(active: usize) -> [PhaseUi; PHASES.len()] {
     })
 }
 
-/// One phase-checklist row's widgets, kept for state updates.
 pub struct PhaseRow {
     row: adw::ActionRow,
     spinner: adw::Spinner,
@@ -82,29 +60,21 @@ mod imp {
 
     #[derive(Default)]
     pub struct PosesPanel {
-        /// Success summary ("N of M images registered"); hidden otherwise.
         pub banner: adw::Banner,
-        /// Named children: "ready", "missing", "running", "failed".
         pub state_stack: gtk::Stack,
         pub matcher_row: adw::ComboRow,
         pub run_btn: gtk::Button,
-        /// "Recovering camera poses…" (or "Cancelling…") over the checklist.
         pub running_title: gtk::Label,
-        /// One checklist row per [`PHASES`] entry.
         pub phase_rows: RefCell<Vec<PhaseRow>>,
-        /// Index into [`PHASES`] of the phase currently running, if any.
         pub active_phase: Cell<Option<usize>>,
         pub elapsed_label: gtk::Label,
         pub run_started: Cell<Option<Instant>>,
         pub progress: gtk::ProgressBar,
         pub cancel_btn: gtk::Button,
         pub failed_page: adw::StatusPage,
-        /// Raw subprocess output, shared across all states.
         pub log_expander: gtk::Expander,
         pub log_view: gtk::TextView,
         pub running: Cell<bool>,
-        /// Current phase is Mapping: pulse the bar instead of a fraction
-        /// (GLOMAP emits no usable `[done/total]` counters).
         pub mapping: Cell<bool>,
         pub cancel_token: RefCell<Option<CancellationToken>>,
     }
@@ -123,7 +93,6 @@ mod imp {
 
             self.banner.set_revealed(false);
 
-            // --- "ready": matcher choice + Run button ---
             self.matcher_row.set_title("Matcher");
             self.matcher_row
                 .set_subtitle("Auto uses Sequential for video frames, Exhaustive otherwise");
@@ -165,7 +134,6 @@ mod imp {
                 .child(&ready_box)
                 .build();
 
-            // --- "missing": binaries not found ---
             let check_btn = gtk::Button::new();
             check_btn.set_child(Some(
                 &adw::ButtonContent::builder()
@@ -186,10 +154,6 @@ mod imp {
                 .child(&check_btn)
                 .build();
 
-            // --- "running": phase checklist + progress + elapsed + cancel.
-            // The checklist is the no-log-reading progress story: one row
-            // per SfM phase with pending/spinner/checkmark states and the
-            // live counter in the active row's subtitle. ---
             self.running_title.add_css_class("title-2");
             self.running_title.set_text("Recovering camera poses…");
 
@@ -240,8 +204,6 @@ mod imp {
                 .child(&running_box)
                 .build();
 
-            // --- "failed": error status page (title/description set per
-            // error); scrolled because a stderr tail can be many lines ---
             let retry_btn = gtk::Button::new();
             retry_btn.set_child(Some(
                 &adw::ButtonContent::builder()
@@ -268,7 +230,6 @@ mod imp {
             self.state_stack.add_named(&failed_scrolled, Some("failed"));
             self.state_stack.set_vexpand(true);
 
-            // --- Log expander ---
             self.log_view.set_editable(false);
             self.log_view.set_cursor_visible(false);
             self.log_view.set_monospace(true);
@@ -297,7 +258,6 @@ mod imp {
             vbox.append(&self.log_expander);
             obj.set_child(Some(&vbox));
 
-            // --- Interactions ---
             self.run_btn.connect_clicked(clone!(
                 #[weak]
                 obj,
@@ -319,8 +279,6 @@ mod imp {
                 move |_| obj.refresh_idle_state()
             ));
 
-            // Refresh whenever the panel becomes visible (stage selected /
-            // project opened): re-checks binaries and the saved SfM state.
             obj.connect_map(|obj| obj.refresh_idle_state());
         }
     }
@@ -346,13 +304,10 @@ impl PosesPanel {
         Self::default()
     }
 
-    /// The ancestor [`crate::window::Window`], once this widget is rooted.
     fn window(&self) -> Option<crate::window::Window> {
         self.root().and_downcast()
     }
 
-    /// Refresh the non-running UI: banner from saved SfM state, and the
-    /// ready/missing page depending on binary discovery. No-op mid-run.
     fn refresh_idle_state(&self) {
         let imp = self.imp();
         if imp.running.get() {
@@ -366,9 +321,6 @@ impl PosesPanel {
                 imp.banner.set_revealed(false);
             }
         }
-        // Discovery is a handful of stat calls — cheap enough for the main
-        // thread, and re-checking on every map picks up a fresh fetch-sfm.sh
-        // run without restarting the app.
         match og_sfm::discover::find_binaries() {
             Ok(_) => imp.state_stack.set_visible_child_name("ready"),
             Err(_) => imp.state_stack.set_visible_child_name("missing"),
@@ -392,9 +344,6 @@ impl PosesPanel {
         banner.set_revealed(true);
     }
 
-    /// The matcher to use: the explicit choice, or for Auto: Sequential
-    /// when the images came from a video (temporal ordering), else
-    /// Exhaustive.
     fn chosen_matcher(&self, video_source: bool) -> Matcher {
         match self.imp().matcher_row.selected() {
             1 => Matcher::Sequential,
@@ -404,9 +353,6 @@ impl PosesPanel {
         }
     }
 
-    /// Kick off an SfM run: validate preconditions, reset stale SfM state
-    /// (the run replaces the database and sparse model on disk), and spawn
-    /// the pipeline on the runtime with events drained back here.
     fn start_run(&self) {
         let imp = self.imp();
         let Some(win) = self.window() else { return };
@@ -437,8 +383,6 @@ impl PosesPanel {
         };
         let matcher = self.chosen_matcher(video_source);
 
-        // The run deletes the old database + sparse model, so a previously
-        // Done stage must not stay Done if this run fails or is cancelled.
         {
             let mut p = project.borrow_mut();
             if p.meta.sfm.done {
@@ -446,12 +390,11 @@ impl PosesPanel {
                 if let Err(e) = p.save() {
                     tracing::error!("project save failed: {e}");
                     drop(p);
-                    win.show_error_toast(&format!("Could not save project: {e}"));
+                    win.show_toast(&format!("Could not save project: {e}"));
                 }
             }
         }
 
-        // --- UI to Running ---
         imp.running.set(true);
         imp.mapping.set(false);
         imp.banner.set_revealed(false);
@@ -467,8 +410,6 @@ impl PosesPanel {
         imp.state_stack.set_visible_child_name("running");
         win.set_stage_status(Stage::Poses, &StageStatus::Running);
 
-        // Pulse timer: bar pulses only during Mapping (no usable counters);
-        // the elapsed clock updates on the same tick.
         let weak = self.downgrade();
         glib::timeout_add_local(Duration::from_millis(120), move || match weak.upgrade() {
             Some(panel) if panel.imp().running.get() => {
@@ -489,9 +430,6 @@ impl PosesPanel {
         let token = CancellationToken::new();
         *imp.cancel_token.borrow_mut() = Some(token.clone());
 
-        // run_sfm sends its events on a bounded channel; forward them (and
-        // the final result, strictly afterwards) onto one unbounded channel
-        // the main context drains.
         let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
         let (evt_tx, mut evt_rx) = tokio::sync::mpsc::channel::<SfmEvent>(256);
         let forward_tx = ui_tx.clone();
@@ -499,7 +437,7 @@ impl PosesPanel {
             let forward = tokio::spawn(async move {
                 while let Some(event) = evt_rx.recv().await {
                     if forward_tx.send(RunEvent::Sfm(event)).is_err() {
-                        break; // Panel is gone.
+                        break;
                     }
                 }
             });
@@ -507,9 +445,6 @@ impl PosesPanel {
                 bins, images_dir, database, sparse_out, matcher, evt_tx, token,
             )
             .await;
-            // evt_tx was moved into run_pipeline and is dropped by now, so
-            // the forwarder has (or will) run dry: joining it guarantees
-            // Finished arrives after every log/progress event.
             let _ = forward.await;
             let _ = ui_tx.send(RunEvent::Finished(result));
         });
@@ -538,7 +473,6 @@ impl PosesPanel {
         }
     }
 
-    /// Apply one display state per checklist row.
     fn set_phase_ui(&self, states: &[PhaseUi; PHASES.len()]) {
         for (widgets, state) in self.imp().phase_rows.borrow().iter().zip(states) {
             widgets.spinner.set_visible(*state == PhaseUi::Active);
@@ -569,8 +503,6 @@ impl PosesPanel {
                 imp.progress.set_fraction(0.0);
             }
             SfmEvent::Progress { done, total } => {
-                // Mapping keeps pulsing: GLOMAP's counters do not track
-                // overall progress meaningfully.
                 if !imp.mapping.get() && total > 0 {
                     imp.progress
                         .set_fraction(f64::from(done) / f64::from(total));
@@ -585,8 +517,6 @@ impl PosesPanel {
         }
     }
 
-    /// Append one line to the log view, dropping the oldest lines beyond
-    /// [`MAX_LOG_LINES`], and keep the end visible while expanded.
     fn append_log(&self, line: &str) {
         let imp = self.imp();
         let buffer = imp.log_view.buffer();
@@ -608,8 +538,6 @@ impl PosesPanel {
         }
     }
 
-    /// Back on the main context: persist the outcome, update the sidebar,
-    /// and swap to the matching UI state.
     fn finish_run(&self, result: Result<SfmResult, SfmError>) {
         let imp = self.imp();
         imp.running.set(false);
@@ -620,7 +548,6 @@ impl PosesPanel {
 
         match result {
             Ok(SfmResult { registered, total }) => {
-                // All phases done (visible during the crossfade to ready).
                 self.set_phase_ui(&phase_ui_states(PHASES.len()));
                 if let Some(project) = win.project() {
                     let mut p = project.borrow_mut();
@@ -630,23 +557,21 @@ impl PosesPanel {
                     if let Err(e) = p.save() {
                         tracing::error!("project save failed: {e}");
                         drop(p);
-                        win.show_error_toast(&format!("Could not save project: {e}"));
+                        win.show_toast(&format!("Could not save project: {e}"));
                     }
                 }
-                win.refresh_stage_statuses(); // Poses Done, Train unlocks.
+                win.refresh_stage_statuses();
                 win.refresh_scene_overlay();
                 self.show_success_banner(registered, total);
                 imp.state_stack.set_visible_child_name("ready");
                 win.show_toast("Pose recovery finished");
             }
             Err(SfmError::Cancelled) => {
-                win.refresh_stage_statuses(); // Back to derived Ready.
+                win.refresh_stage_statuses();
                 imp.state_stack.set_visible_child_name("ready");
                 win.show_toast("Pose recovery cancelled");
             }
             Err(SfmError::BinariesNotFound) => {
-                // Only reachable if the binaries vanished between the
-                // pre-run check and now; treat like the pre-run miss.
                 win.refresh_stage_statuses();
                 imp.state_stack.set_visible_child_name("missing");
             }
@@ -673,8 +598,6 @@ impl PosesPanel {
     }
 }
 
-/// Delete stale outputs (a leftover database or sparse model would corrupt
-/// a re-run), then run the COLMAP + GLOMAP pipeline.
 async fn run_pipeline(
     bins: SfmBinaries,
     images_dir: PathBuf,
@@ -714,7 +637,6 @@ mod tests {
         assert_eq!(phase_ui_states(0), [Active, Pending, Pending]);
         assert_eq!(phase_ui_states(1), [Done, Active, Pending]);
         assert_eq!(phase_ui_states(2), [Done, Done, Active]);
-        // PHASES.len() marks the whole pipeline finished.
         assert_eq!(phase_ui_states(PHASES.len()), [Done, Done, Done]);
     }
 

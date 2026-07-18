@@ -1,5 +1,3 @@
-//! Welcome view: new/open project buttons plus a recent-projects list.
-
 use gtk::{gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
@@ -15,8 +13,6 @@ mod imp {
 
     #[derive(Default)]
     pub struct Welcome {
-        /// "Recent Projects" heading + list; rebuilt on every map so the
-        /// list stays current and rows can be removed/deleted in place.
         pub recents_heading: gtk::Label,
         pub recents_list: gtk::ListBox,
     }
@@ -81,8 +77,6 @@ mod imp {
             vbox.append(&self.recents_heading);
             vbox.append(&self.recents_list);
 
-            // Rebuild whenever the welcome view is shown: picks up new
-            // entries and reflects removals/deletions immediately.
             obj.connect_map(|obj| obj.rebuild_recents());
 
             let status = adw::StatusPage::builder()
@@ -120,12 +114,10 @@ impl Welcome {
         Self::default()
     }
 
-    /// The ancestor [`crate::window::Window`], once this widget is rooted.
     fn window(&self) -> Option<crate::window::Window> {
         self.root().and_downcast()
     }
 
-    /// New Project: pick a folder, confirm a name, create the project there.
     fn new_project_flow(&self) {
         let Some(win) = self.window() else { return };
         let dialog = gtk::FileDialog::builder()
@@ -138,8 +130,6 @@ impl Welcome {
                 #[weak]
                 win,
                 move |result| {
-                    // Err covers both dismissal and real failures; either way
-                    // there is nothing to create.
                     let Ok(folder) = result else { return };
                     let Some(path) = folder.path() else { return };
                     ask_project_name(&win, path);
@@ -148,7 +138,6 @@ impl Welcome {
         );
     }
 
-    /// Open Project: pick a folder, open it, toast on failure.
     fn open_project_flow(&self) {
         let Some(win) = self.window() else { return };
         let dialog = gtk::FileDialog::builder()
@@ -174,8 +163,6 @@ impl Welcome {
         open_into_window(&win, path);
     }
 
-    /// Rebuild the recent-projects list from disk; hides the section when
-    /// the list is empty.
     fn rebuild_recents(&self) {
         let imp = self.imp();
         imp.recents_list.remove_all();
@@ -213,8 +200,6 @@ impl Welcome {
         }
     }
 
-    /// Ask what to do with a recent project: drop it from the list, or
-    /// also delete its files from disk.
     fn confirm_delete(&self, entry: crate::recents::RecentEntry) {
         let Some(win) = self.window() else { return };
         let alert = adw::AlertDialog::builder()
@@ -249,8 +234,6 @@ impl Welcome {
         });
     }
 
-    /// Delete the project's files on the blocking pool, then drop it from
-    /// the recents list. On failure the entry stays so the user can retry.
     fn delete_project(&self, entry: crate::recents::RecentEntry) {
         let Some(win) = self.window() else { return };
         let path = entry.path.clone();
@@ -270,7 +253,7 @@ impl Welcome {
                 }
                 Err(e) => {
                     tracing::error!("project delete failed: {e}");
-                    win.show_error_toast(&format!("Could not delete project: {e}"));
+                    win.show_toast(&format!("Could not delete project: {e}"));
                 }
             }
             welcome.rebuild_recents();
@@ -281,12 +264,10 @@ impl Welcome {
 fn open_into_window(win: &crate::window::Window, path: &Path) {
     match Project::open(path) {
         Ok(project) => win.set_project(project),
-        Err(e) => win.show_error_toast(&format!("Could not open project: {e}")),
+        Err(e) => win.show_toast(&format!("Could not open project: {e}")),
     }
 }
 
-/// Name-entry dialog for a new project; defaults to the folder's basename.
-/// The project is created in the chosen folder directly, not a subdirectory.
 fn ask_project_name(win: &crate::window::Window, folder: PathBuf) {
     let default_name = folder
         .file_name()
@@ -326,7 +307,7 @@ fn ask_project_name(win: &crate::window::Window, folder: PathBuf) {
                 };
                 match Project::create(&folder, &name) {
                     Ok(project) => win.set_project(project),
-                    Err(e) => win.show_error_toast(&format!("Could not create project: {e}")),
+                    Err(e) => win.show_toast(&format!("Could not create project: {e}")),
                 }
             }
         ),

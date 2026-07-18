@@ -1,7 +1,3 @@
-//! Video frame extraction via GStreamer: decode every frame, sample on
-//! an interval, optionally keep the sharpest frame per interval window
-//! (variance-of-Laplacian), and write the survivors as JPEGs.
-
 use crate::{ImportError, ImportReport, sharpness::variance_of_laplacian};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -11,26 +7,12 @@ use std::path::Path;
 
 const JPEG_QUALITY: u8 = 92;
 
-/// Frame extraction parameters.
-///
-/// `every_nth` is the sampling interval: the decoded frame stream is
-/// split into consecutive windows of `every_nth` frames and one frame
-/// is kept per window (`0` is treated as `1`, i.e. keep everything).
-///
-/// `sharpness_window` toggles sharpness selection: when `> 0` the
-/// sharpest frame of each window (by variance-of-Laplacian) is kept;
-/// when `0` the first frame of each window is kept directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtractOptions {
     pub every_nth: u32,
     pub sharpness_window: u32,
 }
 
-/// Decode `video` and write selected frames into `dest_dir` as
-/// `frame_00001.jpg`, `frame_00002.jpg`, … (JPEG quality 92), creating
-/// `dest_dir` if needed. See [`ExtractOptions`] for the selection
-/// semantics. `progress` is called with the running count of decoded
-/// frames (once per decoded frame).
 pub fn extract_frames(
     video: &Path,
     dest_dir: &Path,
@@ -39,9 +21,6 @@ pub fn extract_frames(
 ) -> Result<ImportReport, ImportError> {
     gst::init().map_err(|e| ImportError::Gst(format!("init failed: {e}")))?;
 
-    // Canonicalize up front: rejects missing files with a clear io error
-    // instead of a pipeline stall, and yields the absolute path a file://
-    // URI requires.
     let video = video.canonicalize()?;
     std::fs::create_dir_all(dest_dir)?;
 
@@ -54,17 +33,11 @@ pub fn extract_frames(
     let pipeline = gst::parse::launch(&desc)
         .map_err(|e| ImportError::Gst(format!("pipeline construction failed: {e}")))?;
 
-    // From here on the pipeline exists: every exit path — including
-    // setup failures inside `run_pipeline` — must go through the Null
-    // teardown below, or streaming threads may be left running.
     let result = run_pipeline(&pipeline, dest_dir, opts, &mut progress);
     let _ = pipeline.set_state(gst::State::Null);
     result
 }
 
-/// Post-construction phase: locate the appsink, start the pipeline and
-/// pump frames. Fallible so that [`extract_frames`] can capture any
-/// failure and still run the unconditional `set_state(Null)` teardown.
 fn run_pipeline(
     pipeline: &gst::Element,
     dest_dir: &Path,
@@ -91,8 +64,6 @@ fn run_pipeline(
     pump_frames(&sink, &bus, dest_dir, opts, progress)
 }
 
-/// Pull decoded frames from `sink` until EOS, applying the window
-/// selection from `opts` and writing kept frames to `dest_dir`.
 fn pump_frames(
     sink: &AppSink,
     bus: &gst::Bus,
@@ -105,8 +76,6 @@ fn pump_frames(
 
     let mut decoded: u32 = 0;
     let mut written: u32 = 0;
-    // Best frame of the current window (score, frame); flushed when the
-    // window closes.
     let mut best: Option<(f64, RgbImage)> = None;
 
     loop {
@@ -150,7 +119,6 @@ fn pump_frames(
         }
     }
 
-    // Flush a trailing partial window.
     if let Some((_, img)) = best.take() {
         written += 1;
         write_jpeg(&img, dest_dir, written)?;
@@ -166,8 +134,6 @@ fn pump_frames(
     })
 }
 
-/// Convert an appsink RGB sample into an [`RgbImage`], honoring the
-/// row stride (rows may be padded to a 4-byte boundary).
 fn sample_to_rgb(sample: &gst::Sample) -> Result<RgbImage, ImportError> {
     let caps = sample
         .caps()
@@ -211,7 +177,6 @@ fn sample_to_rgb(sample: &gst::Sample) -> Result<RgbImage, ImportError> {
         .ok_or_else(|| ImportError::Decode("frame buffer size mismatch".into()))
 }
 
-/// Write `img` as `dest_dir/frame_{index:05}.jpg` at quality 92.
 fn write_jpeg(img: &RgbImage, dest_dir: &Path, index: u32) -> Result<(), ImportError> {
     let path = dest_dir.join(format!("frame_{index:05}.jpg"));
     let file = std::fs::File::create(&path)?;

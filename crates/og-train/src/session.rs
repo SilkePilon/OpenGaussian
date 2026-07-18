@@ -1,6 +1,3 @@
-//! A running brush training process: event stream, pause/resume/stop, live
-//! splat snapshots, and CPU readback/export of the latest splats.
-
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
@@ -17,38 +14,32 @@ use tokio_util::sync::CancellationToken;
 use crate::settings::{TrainSettings, apply_settings};
 use crate::{RawSplats, SplatView};
 
-/// High-level training progress events, mapped from brush's
-/// [`ProcessMessage`] stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrainEvent {
-    /// The process started / the dataset is being mounted and loaded.
     Loading,
-    /// The dataset finished loading; training is about to begin.
-    DatasetReady { views: u32 },
-    /// A training step completed.
-    Step { iter: u32, total: u32 },
-    /// A refine (densify/prune) pass ran.
-    Refined { splat_count: u32 },
-    /// An eval pass ran (only when the dataset has an eval split).
-    Eval { iter: u32, psnr: f32, ssim: f32 },
-    /// The live splat snapshot ([`TrainSession::splats`]) was updated.
-    /// `up_axis` is brush's world-up estimate for the scene (viewers should
-    /// orient themselves by it — COLMAP worlds are rarely `+Y`-up).
+    DatasetReady {
+        views: u32,
+    },
+    Step {
+        iter: u32,
+        total: u32,
+    },
+    Refined {
+        splat_count: u32,
+    },
+    Eval {
+        iter: u32,
+        psnr: f32,
+        ssim: f32,
+    },
     SplatsUpdated {
         count: u32,
-        up_axis: Option<glam::Vec3>,
     },
-    /// A non-fatal problem occurred; training continues.
     Warning(String),
-    /// Training finished (or the stream ended).
     Done,
-    /// Training aborted with an error.
     Failed(String),
 }
 
-/// A handle to a running (or paused/finished) training process.
-///
-/// Dropping the session aborts the training driver task.
 pub struct TrainSession {
     events_rx: Option<mpsc::Receiver<TrainEvent>>,
     splat_view: Slot<Splats>,
@@ -58,13 +49,6 @@ pub struct TrainSession {
 }
 
 impl TrainSession {
-    /// Start training on `project_dir` (a directory brush-dataset can load:
-    /// `images/` + `sparse/0/` for COLMAP layouts).
-    ///
-    /// A burn device must have been registered first (see
-    /// [`burn_init_setup`](crate::burn_init_setup) /
-    /// [`burn_init_device`](crate::burn_init_device)); the stream waits for
-    /// one otherwise. Must be called from within a tokio runtime.
     pub fn start(project_dir: PathBuf, settings: TrainSettings) -> Self {
         let (tx, rx) = mpsc::channel(256);
         let (gate_tx, gate_rx) = watch::channel(true);
@@ -98,65 +82,37 @@ impl TrainSession {
         }
     }
 
-    /// Take the training event receiver. May only be called once.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called a second time.
     pub fn events(&mut self) -> mpsc::Receiver<TrainEvent> {
         self.events_rx
             .take()
             .expect("TrainSession::events() may only be called once")
     }
 
-    /// Live view of the latest splat snapshot, updated as training runs.
-    /// Cloneable and cheap; safe to hand to a viewer.
     pub fn splats(&self) -> Slot<Splats> {
         self.splat_view.clone()
     }
 
-    /// Pause training: the driver stops polling the training stream before
-    /// the next message. A step already in flight still completes.
     pub fn pause(&self) {
         let _ = self.gate.send(false);
     }
 
-    /// Resume a paused session.
     pub fn resume(&self) {
         let _ = self.gate.send(true);
     }
 
-    /// Stop training permanently. The driver task exits and the training
-    /// stream is dropped; the last published splats stay readable.
     pub fn stop(&self) {
         self.cancel.cancel();
     }
 
-    /// Export the latest splat snapshot as a binary PLY file at `path`
-    /// (parent directories are created as needed).
     pub async fn export_ply(&self, path: &Path) -> anyhow::Result<()> {
         export_ply_from(&self.splat_view, path).await
     }
 
-    /// Read the latest splat snapshot back to the CPU in the layout
-    /// `og_io::spz::SplatBuffers` expects (log scales, pre-sigmoid alphas,
-    /// `[x, y, z, w]` quaternions, DC in `colors`, rest coefficients in `sh`
-    /// coefficient-major RGB-interleaved).
-    ///
-    /// Returns `None` when no splats have been published yet or GPU readback
-    /// fails (the failure is logged).
     pub async fn read_splats(&self) -> Option<RawSplats> {
         read_splats_from(&self.splat_view).await
     }
 }
 
-/// Export the latest splat snapshot in `view` as a binary PLY file at `path`
-/// (parent directories are created as needed).
-///
-/// Free-function form of [`TrainSession::export_ply`]: a [`SplatView`] clone
-/// is `Send` and independent of the session's lifetime, so callers holding
-/// the session in main-thread-only storage can clone the view out and run
-/// the export on a worker runtime.
 pub async fn export_ply_from(view: &SplatView, path: &Path) -> anyhow::Result<()> {
     let splats = view.latest().context("no splats available to export yet")?;
     let bytes = brush_serde::splat_to_ply(splats, None)
@@ -173,11 +129,6 @@ pub async fn export_ply_from(view: &SplatView, path: &Path) -> anyhow::Result<()
     Ok(())
 }
 
-/// Read the latest splat snapshot in `view` back to the CPU. Free-function
-/// form of [`TrainSession::read_splats`]; see there for the layout contract.
-///
-/// Returns `None` when no splats have been published yet or GPU readback
-/// fails (the failure is logged).
 pub async fn read_splats_from(view: &SplatView) -> Option<RawSplats> {
     let splats = view.latest()?;
     match read_raw_splats(splats).await {
@@ -196,15 +147,6 @@ impl Drop for TrainSession {
     }
 }
 
-/// Read `splats` back from the GPU into [`RawSplats`].
-///
-/// brush packs means(3) + rotations(4, `[w, x, y, z]`) + log scales(3) into a
-/// single `[N, 10]` `transforms` tensor, and SH coefficients as
-/// `[N, coeffs, 3]` (coefficient-major, RGB innermost) — which is exactly the
-/// SPZ writer's expected `sh` layout, no permute needed. Rotations are
-/// reordered to the SPZ writer's `[x, y, z, w]`. Any Mip-Splatting scale
-/// floor is baked into the raw scales/opacities first, mirroring brush's own
-/// PLY export.
 async fn read_raw_splats(splats: Splats) -> anyhow::Result<RawSplats> {
     let splats = splats.bake_min_scale();
     let n = splats.num_splats() as usize;
@@ -256,7 +198,6 @@ async fn read_raw_splats(splats: Splats) -> anyhow::Result<RawSplats> {
     for i in 0..n {
         let t = &transforms[i * 10..(i + 1) * 10];
         means.push([t[0], t[1], t[2]]);
-        // brush stores [w, x, y, z]; SPZ wants [x, y, z, w].
         rotations.push([t[4], t[5], t[6], t[3]]);
         scales.push([t[7], t[8], t[9]]);
 
@@ -276,24 +217,15 @@ async fn read_raw_splats(splats: Splats) -> anyhow::Result<RawSplats> {
     })
 }
 
-/// Map a brush [`ProcessMessage`] onto a [`TrainEvent`]. Returns `None` for
-/// messages that have no user-facing meaning (initial config echo, PLY-viewer
-/// loading milestones).
 fn map_message(msg: ProcessMessage, total_steps: u32) -> Option<TrainEvent> {
     match msg {
         ProcessMessage::NewProcess | ProcessMessage::StartLoading { .. } => {
             Some(TrainEvent::Loading)
         }
-        ProcessMessage::SplatsUpdated {
-            num_splats,
-            up_axis,
-            ..
-        } => Some(TrainEvent::SplatsUpdated {
-            count: num_splats,
-            up_axis,
-        }),
+        ProcessMessage::SplatsUpdated { num_splats, .. } => {
+            Some(TrainEvent::SplatsUpdated { count: num_splats })
+        }
         ProcessMessage::Warning { error } => Some(TrainEvent::Warning(format!("{error:#}"))),
-        // Only emitted on the (non-training) PLY-viewing path.
         ProcessMessage::DoneLoading => None,
         ProcessMessage::TrainMessage(msg) => match msg {
             TrainMessage::TrainConfig { .. } => None,
@@ -323,12 +255,6 @@ fn map_message(msg: ProcessMessage, total_steps: u32) -> Option<TrainEvent> {
     }
 }
 
-/// Drive the brush process stream, forwarding mapped events to `tx`.
-///
-/// brush's stream only advances when polled, so pausing is simply not
-/// polling: before each `next()` the driver waits until the `gate` watch
-/// holds `true`. Cancellation wins over both the gate wait and an in-flight
-/// poll.
 async fn drive(
     mut stream: Pin<Box<dyn ProcessStream>>,
     tx: mpsc::Sender<TrainEvent>,
@@ -338,7 +264,6 @@ async fn drive(
 ) {
     let mut done_sent = false;
     loop {
-        // Wait for the gate to open (resume) without missing a stop request.
         while !*gate.borrow() {
             tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -408,7 +333,7 @@ mod tests {
     #[test]
     fn splats_updated_maps_count() {
         let msg = ProcessMessage::SplatsUpdated {
-            up_axis: Some(glam::Vec3::NEG_Y),
+            up_axis: None,
             frame: 0,
             total_frames: 1,
             num_splats: 42_000,
@@ -416,10 +341,7 @@ mod tests {
         };
         assert_eq!(
             map_message(msg, TOTAL),
-            Some(TrainEvent::SplatsUpdated {
-                count: 42_000,
-                up_axis: Some(glam::Vec3::NEG_Y),
-            })
+            Some(TrainEvent::SplatsUpdated { count: 42_000 })
         );
     }
 
