@@ -566,7 +566,16 @@ impl TrainPanel {
                     .push(Series::SplatCount, imp.last_iter.get(), splat_count as f32);
             }
             TrainEvent::Eval { iter, psnr, .. } => imp.chart.push(Series::Psnr, iter, psnr),
-            TrainEvent::SplatsUpdated { count } => self.set_splat_count(count),
+            TrainEvent::SplatsUpdated { count, up_axis } => {
+                self.set_splat_count(count);
+                // brush's scene-up estimate orients the 3D view (COLMAP
+                // worlds are rarely +Y-up).
+                if let Some(up) = up_axis
+                    && let Some(win) = self.window()
+                {
+                    win.viewport().set_scene_up(up);
+                }
+            }
             TrainEvent::Warning(msg) => {
                 tracing::warn!("training warning: {msg}");
                 if let Some(win) = self.window() {

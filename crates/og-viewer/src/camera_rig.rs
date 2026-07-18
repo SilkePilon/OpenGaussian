@@ -16,19 +16,25 @@ const PITCH_LIMIT: f32 = 89.0 * std::f32::consts::PI / 180.0;
 const MIN_DISTANCE: f32 = 0.01;
 
 /// Orbit camera state: the camera sits `distance` away from `target`, at
-/// spherical angles `yaw` (around world `+Y`) and `pitch` (elevation),
-/// looking at the target.
+/// spherical angles `yaw` (around the scene's up axis) and `pitch`
+/// (elevation), looking at the target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraRig {
     pub target: Vec3,
     pub distance: f32,
-    /// Radians around world `+Y`; `0` places the camera on the `+Z` axis.
+    /// Radians around the scene up axis; `0` places the camera on the axis
+    /// that `+Z` maps to under the up-frame rotation.
     pub yaw: f32,
     /// Radians of elevation; positive raises the camera above the target.
     /// Clamped to just under +/-90 degrees.
     pub pitch: f32,
     /// Vertical field of view in radians.
     pub fov_y: f64,
+    /// World-space scene up axis (unit). COLMAP/brush reconstructions
+    /// rarely have `+Y` up — without this the view renders upside down.
+    /// Set from brush's `up_axis` estimate (training) or the mean camera
+    /// up of the sparse model (overlay).
+    pub up: Vec3,
 }
 
 impl Default for CameraRig {
@@ -39,6 +45,7 @@ impl Default for CameraRig {
             yaw: 0.0,
             pitch: 0.0,
             fov_y: 60f64.to_radians(),
+            up: Vec3::Y,
         }
     }
 }
@@ -90,19 +97,35 @@ impl CameraRig {
         )
     }
 
-    /// Unit direction from target to camera.
+    /// Point the rig at a scene whose up axis is `up` (normalized; ignored
+    /// when zero-length or non-finite). The orbit angles are kept — the
+    /// camera swings with the new frame.
+    pub fn set_up(&mut self, up: Vec3) {
+        let norm = up.normalize_or_zero();
+        if norm != Vec3::ZERO && norm.is_finite() {
+            self.up = norm;
+        }
+    }
+
+    /// Rotation taking the canonical `+Y`-up frame to the scene's up frame.
+    fn frame(&self) -> glam::Quat {
+        Quat::from_rotation_arc(Vec3::Y, self.up)
+    }
+
+    /// Unit direction from target to camera. Spherical in the canonical
+    /// `+Y`-up frame, then rotated into the scene's up frame.
     fn offset_dir(&self) -> Vec3 {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
-        Vec3::new(sy * cp, sp, cy * cp)
+        self.frame() * Vec3::new(sy * cp, sp, cy * cp)
     }
 
     /// World-space camera axes: (right, up, forward), where forward points
     /// from the camera toward the target. Well-defined because pitch is
-    /// clamped away from the poles.
+    /// clamped away from the poles (relative to the scene up axis).
     fn basis(&self) -> (Vec3, Vec3, Vec3) {
         let forward = -self.offset_dir();
-        let right = forward.cross(Vec3::Y).normalize();
+        let right = forward.cross(self.up).normalize();
         let up = right.cross(forward);
         (right, up, forward)
     }
@@ -208,6 +231,35 @@ mod tests {
         );
         // Wider than tall: fov_x > fov_y.
         assert!(cam.fov_x > cam.fov_y);
+    }
+
+    #[test]
+    fn up_axis_flips_the_view() {
+        let mut rig = CameraRig::default();
+        rig.set_up(Vec3::NEG_Y);
+        let cam = rig.to_camera(1.0);
+        // Camera still looks at the target...
+        let forward = cam.rotation * Vec3::Z;
+        let expected = (rig.target - cam.position).normalize();
+        assert!(
+            forward.distance(expected) < EPS,
+            "forward = {forward}, expected = {expected}"
+        );
+        // ...and its image-down axis (local +Y) now points opposite the
+        // scene up, i.e. along world +Y for a -Y-up scene.
+        let down = cam.rotation * Vec3::Y;
+        assert!(down.distance(Vec3::Y) < EPS, "down = {down}");
+    }
+
+    #[test]
+    fn set_up_normalizes_and_ignores_degenerate_vectors() {
+        let mut rig = CameraRig::default();
+        rig.set_up(Vec3::ZERO);
+        assert_eq!(rig.up, Vec3::Y);
+        rig.set_up(Vec3::new(f32::NAN, 0.0, 0.0));
+        assert_eq!(rig.up, Vec3::Y);
+        rig.set_up(Vec3::new(0.0, -2.0, 0.0));
+        assert_eq!(rig.up, Vec3::NEG_Y);
     }
 
     #[test]

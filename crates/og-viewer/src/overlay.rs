@@ -79,11 +79,22 @@ fn find_model_file(dir: &Path, stem: &str) -> anyhow::Result<(PathBuf, bool)> {
     anyhow::bail!("no {stem}.bin or {stem}.txt in {}", dir.to_string_lossy())
 }
 
+/// A loaded COLMAP sparse model, ready for the overlay.
+pub struct SparseScene {
+    pub points: Vec<PointVertex>,
+    pub frusta: Vec<FrustumLines>,
+    /// Estimated world up axis: the mean of the registered cameras' up
+    /// vectors (COLMAP camera local `-Y`). Falls back to `-Y` — the typical
+    /// COLMAP world orientation — when no pose yields a usable estimate.
+    pub up: Vec3,
+}
+
 /// Load a COLMAP sparse model directory (`sparse/0`, binary or text) into
 /// overlay geometry: one [`PointVertex`] per 3D point (RGB from COLMAP) and
-/// one [`FrustumLines`] per registered image. COLMAP stores world-to-cam
-/// poses; they are inverted to cam-to-world for frustum placement.
-pub fn load_sparse(sparse0: &Path) -> anyhow::Result<(Vec<PointVertex>, Vec<FrustumLines>)> {
+/// one [`FrustumLines`] per registered image, plus an estimated scene up
+/// axis. COLMAP stores world-to-cam poses; they are inverted to
+/// cam-to-world for frustum placement.
+pub fn load_sparse(sparse0: &Path) -> anyhow::Result<SparseScene> {
     let (points_path, points_bin) = find_model_file(sparse0, "points3D")?;
     let (images_path, images_bin) = find_model_file(sparse0, "images")?;
     let (cameras_path, cameras_bin) = find_model_file(sparse0, "cameras")?;
@@ -138,12 +149,18 @@ pub fn load_sparse(sparse0: &Path) -> anyhow::Result<(Vec<PointVertex>, Vec<Frus
         0.3
     };
 
+    // Scene up estimate: mean of the cameras' world-space up vectors
+    // (camera local +Y is image-down in the COLMAP/brush convention).
+    let up_sum: Vec3 = poses.iter().map(|(_, rot, _, _)| *rot * Vec3::NEG_Y).sum();
+    let up = up_sum.normalize_or_zero();
+    let up = if up == Vec3::ZERO { Vec3::NEG_Y } else { up };
+
     let frusta = poses
         .into_iter()
         .map(|(pos, rot, fov_x, fov_y)| frustum_lines(pos, rot, fov_x, fov_y, scale))
         .collect();
 
-    Ok((points, frusta))
+    Ok(SparseScene { points, frusta, up })
 }
 
 /// Frusta are drawn in a fixed accent color.
@@ -358,7 +375,12 @@ mod tests {
         )
         .expect("write points");
 
-        let (points, frusta) = load_sparse(dir.path()).expect("load_sparse");
+        let scene = load_sparse(dir.path()).expect("load_sparse");
+        let (points, frusta) = (scene.points, scene.frusta);
+
+        // Identity world-to-cam rotation: the camera's world up is local
+        // -Y, so the estimated scene up is -Y exactly.
+        assert!(scene.up.distance(Vec3::NEG_Y) < EPS, "up = {}", scene.up);
 
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].pos, [1.0, 2.0, 3.0]);

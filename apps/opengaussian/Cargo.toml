@@ -17,6 +17,8 @@ brush-train.workspace = true
 brush-serde.workspace = true
 anyhow.workspace = true
 burn-wgpu.workspace = true
+# Scene up-axis vectors passed between og-train/og-viewer and the viewport.
+glam.workspace = true
 rand.workspace = true
 gtk4.workspace = true
 libadwaita.workspace = true

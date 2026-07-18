@@ -363,7 +363,10 @@ impl Window {
                 return; // A different project was opened mid-load.
             }
             match result {
-                Ok((points, frusta)) => win.viewport().set_scene_overlay(points, frusta),
+                Ok(scene) => {
+                    win.viewport().set_scene_up(scene.up);
+                    win.viewport().set_scene_overlay(scene.points, scene.frusta);
+                }
                 Err(e) => {
                     tracing::warn!("sparse overlay load failed: {e:#}");
                     win.show_error_toast("Could not load the sparse model for display");

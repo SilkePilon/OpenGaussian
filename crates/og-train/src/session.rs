@@ -32,7 +32,12 @@ pub enum TrainEvent {
     /// An eval pass ran (only when the dataset has an eval split).
     Eval { iter: u32, psnr: f32, ssim: f32 },
     /// The live splat snapshot ([`TrainSession::splats`]) was updated.
-    SplatsUpdated { count: u32 },
+    /// `up_axis` is brush's world-up estimate for the scene (viewers should
+    /// orient themselves by it — COLMAP worlds are rarely `+Y`-up).
+    SplatsUpdated {
+        count: u32,
+        up_axis: Option<glam::Vec3>,
+    },
     /// A non-fatal problem occurred; training continues.
     Warning(String),
     /// Training finished (or the stream ended).
@@ -279,9 +284,14 @@ fn map_message(msg: ProcessMessage, total_steps: u32) -> Option<TrainEvent> {
         ProcessMessage::NewProcess | ProcessMessage::StartLoading { .. } => {
             Some(TrainEvent::Loading)
         }
-        ProcessMessage::SplatsUpdated { num_splats, .. } => {
-            Some(TrainEvent::SplatsUpdated { count: num_splats })
-        }
+        ProcessMessage::SplatsUpdated {
+            num_splats,
+            up_axis,
+            ..
+        } => Some(TrainEvent::SplatsUpdated {
+            count: num_splats,
+            up_axis,
+        }),
         ProcessMessage::Warning { error } => Some(TrainEvent::Warning(format!("{error:#}"))),
         // Only emitted on the (non-training) PLY-viewing path.
         ProcessMessage::DoneLoading => None,
@@ -398,7 +408,7 @@ mod tests {
     #[test]
     fn splats_updated_maps_count() {
         let msg = ProcessMessage::SplatsUpdated {
-            up_axis: None,
+            up_axis: Some(glam::Vec3::NEG_Y),
             frame: 0,
             total_frames: 1,
             num_splats: 42_000,
@@ -406,7 +416,10 @@ mod tests {
         };
         assert_eq!(
             map_message(msg, TOTAL),
-            Some(TrainEvent::SplatsUpdated { count: 42_000 })
+            Some(TrainEvent::SplatsUpdated {
+                count: 42_000,
+                up_axis: Some(glam::Vec3::NEG_Y),
+            })
         );
     }
 

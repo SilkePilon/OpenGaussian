@@ -84,6 +84,9 @@ mod imp {
         pub burn_device: RefCell<Option<burn_wgpu::WgpuDevice>>,
         pub points: RefCell<Arc<Vec<PointVertex>>>,
         pub frusta: RefCell<Arc<Vec<FrustumLines>>>,
+        /// Overlay visibility toggles (viewer-window header buttons).
+        pub show_points: Cell<bool>,
+        pub show_frusta: Cell<bool>,
         pub splat_view: RefCell<Option<SplatView>>,
         /// Boxed: `Splats` is 64-byte aligned, above the 16-byte limit
         /// GObject instance private data supports.
@@ -124,6 +127,8 @@ mod imp {
             obj.set_vexpand(true);
             obj.set_focusable(true);
             self.gpu_available.set(true);
+            self.show_points.set(true);
+            self.show_frusta.set(true);
             self.needs_render.set(true);
 
             self.spawn_render_task();
@@ -335,8 +340,16 @@ mod imp {
                 .as_ref()
                 .and_then(|view| view.latest())
                 .or_else(|| self.debug_splats.borrow().as_deref().cloned());
-            let points = self.points.borrow().clone();
-            let frusta = self.frusta.borrow().clone();
+            let points = if self.show_points.get() {
+                self.points.borrow().clone()
+            } else {
+                Arc::new(Vec::new())
+            };
+            let frusta = if self.show_frusta.get() {
+                self.frusta.borrow().clone()
+            } else {
+                Arc::new(Vec::new())
+            };
             let show_overlay = !points.is_empty() || !frusta.is_empty();
             let request = RenderRequest {
                 rig: self.rig.get(),
@@ -354,7 +367,19 @@ mod imp {
             }
         }
 
+        /// Apply one incremental pan from a drag, in widget pixels.
+        fn pan_by(&self, dx: f32, dy: f32) {
+            let obj = self.obj();
+            let (w, h) = (obj.width().max(1) as f32, obj.height().max(1) as f32);
+            let mut rig = self.rig.get();
+            rig.pan(dx / w, dy / h);
+            self.rig.set(rig);
+            self.needs_render.set(true);
+        }
+
         /// Attach the drag/scroll/key controllers. Called from `constructed`.
+        /// 3D-app conventions: left-drag orbits (Shift+left pans), right- or
+        /// middle-drag pans, scroll zooms, WASD+QE fly.
         fn setup_input(&self) {
             let obj = self.obj();
 
@@ -374,23 +399,48 @@ mod imp {
                     let imp = obj.imp();
                     let (lx, ly) = imp.drag_last.replace((ox, oy));
                     let (dx, dy) = ((ox - lx) as f32, (oy - ly) as f32);
-                    let mut rig = imp.rig.get();
                     let shift = gesture
                         .current_event_state()
                         .contains(gdk::ModifierType::SHIFT_MASK);
                     if shift {
-                        let (w, h) = (obj.width().max(1) as f32, obj.height().max(1) as f32);
-                        rig.pan(dx / w, dy / h);
+                        imp.pan_by(dx, dy);
                     } else {
                         // Scene follows the cursor: drag right orbits the
                         // camera left; drag down raises the camera.
+                        let mut rig = imp.rig.get();
                         rig.orbit(-dx * ORBIT_SPEED, dy * ORBIT_SPEED);
+                        imp.rig.set(rig);
+                        imp.needs_render.set(true);
                     }
-                    imp.rig.set(rig);
-                    imp.needs_render.set(true);
                 }
             ));
             obj.add_controller(drag);
+
+            // Right- and middle-button drags pan (each gesture keeps its own
+            // last-offset so the shared `drag_last` cell stays left-only).
+            for button in [gdk::BUTTON_SECONDARY, gdk::BUTTON_MIDDLE] {
+                let pan = gtk::GestureDrag::new();
+                pan.set_button(button);
+                let last = std::rc::Rc::new(Cell::new((0.0f64, 0.0f64)));
+                let begin_last = last.clone();
+                pan.connect_drag_begin(clone!(
+                    #[weak]
+                    obj,
+                    move |_, _, _| {
+                        begin_last.set((0.0, 0.0));
+                        obj.grab_focus();
+                    }
+                ));
+                pan.connect_drag_update(clone!(
+                    #[weak]
+                    obj,
+                    move |_, ox, oy| {
+                        let (lx, ly) = last.replace((ox, oy));
+                        obj.imp().pan_by((ox - lx) as f32, (oy - ly) as f32);
+                    }
+                ));
+                obj.add_controller(pan);
+            }
 
             let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             scroll.connect_scroll(clone!(
@@ -481,6 +531,38 @@ impl Viewport {
         *imp.points.borrow_mut() = Arc::new(points);
         *imp.frusta.borrow_mut() = Arc::new(frusta);
         imp.needs_render.set(true);
+    }
+
+    /// Orient the camera rig to the scene's world up axis (COLMAP/brush
+    /// worlds are rarely `+Y`-up — without this the view is upside down).
+    pub fn set_scene_up(&self, up: glam::Vec3) {
+        let imp = self.imp();
+        let mut rig = imp.rig.get();
+        rig.set_up(up);
+        if rig != imp.rig.get() {
+            imp.rig.set(rig);
+            imp.needs_render.set(true);
+        }
+    }
+
+    /// Show or hide the sparse-point overlay layer.
+    pub fn set_show_points(&self, show: bool) {
+        self.imp().show_points.set(show);
+        self.imp().needs_render.set(true);
+    }
+
+    pub fn show_points(&self) -> bool {
+        self.imp().show_points.get()
+    }
+
+    /// Show or hide the camera-pose (frustum) overlay layer.
+    pub fn set_show_frusta(&self, show: bool) {
+        self.imp().show_frusta.set(show);
+        self.imp().needs_render.set(true);
+    }
+
+    pub fn show_frusta(&self) -> bool {
+        self.imp().show_frusta.get()
     }
 
     /// Attach a live training splat view; the viewport polls `latest()` every

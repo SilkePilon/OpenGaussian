@@ -10,6 +10,7 @@ brush-dataset = { workspace = true }
 brush-process = { workspace = true }
 brush-render = { workspace = true }
 brush-serde = { workspace = true }
+glam = { workspace = true }
 og-io = { path = "../og-io" }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

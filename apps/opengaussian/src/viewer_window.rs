@@ -25,8 +25,34 @@ pub fn present(win: &crate::window::Window) {
         Some(p) => format!("3D View — {}", p.borrow().meta.name),
         None => "3D View".to_string(),
     };
+    let header = adw::HeaderBar::new();
+
+    // Overlay layer toggles. State lives on the viewport, so it survives
+    // closing and reopening the window.
+    let viewport = win.viewport();
+    let points_btn = gtk::ToggleButton::new();
+    points_btn.set_icon_name("view-app-grid-symbolic");
+    points_btn.set_tooltip_text(Some("Show sparse points"));
+    points_btn.set_active(viewport.show_points());
+    points_btn.connect_toggled(clone!(
+        #[weak]
+        viewport,
+        move |btn| viewport.set_show_points(btn.is_active())
+    ));
+    let poses_btn = gtk::ToggleButton::new();
+    poses_btn.set_icon_name("camera-photo-symbolic");
+    poses_btn.set_tooltip_text(Some("Show camera poses"));
+    poses_btn.set_active(viewport.show_frusta());
+    poses_btn.connect_toggled(clone!(
+        #[weak]
+        viewport,
+        move |btn| viewport.set_show_frusta(btn.is_active())
+    ));
+    header.pack_start(&points_btn);
+    header.pack_start(&poses_btn);
+
     let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&win.viewport()));
 
     let window = adw::Window::builder()

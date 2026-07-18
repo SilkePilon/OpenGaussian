@@ -41,7 +41,10 @@ async fn training_and_viewer_progress_concurrently() {
             .expect("OPENGAUSSIAN_TEST_PROJECT not set (project dir with images/ + sparse/0)"),
     ));
     assert!(source.join("images").is_dir(), "no images/ in source");
-    assert!(source.join("sparse").join("0").is_dir(), "no sparse/0 in source");
+    assert!(
+        source.join("sparse").join("0").is_dir(),
+        "no sparse/0 in source"
+    );
 
     // Temp project: symlinked inputs, private checkpoints dir.
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -74,7 +77,8 @@ async fn training_and_viewer_progress_concurrently() {
 
     // Optional sparse overlay, like the pop-out shows after SfM.
     let (points, frusta) = if overlay {
-        og_viewer::load_sparse(&source.join("sparse").join("0")).expect("load_sparse")
+        let scene = og_viewer::load_sparse(&source.join("sparse").join("0")).expect("load_sparse");
+        (scene.points, scene.frusta)
     } else {
         (Vec::new(), Vec::new())
     };
@@ -108,14 +112,19 @@ async fn training_and_viewer_progress_concurrently() {
         let camera = CameraRig::default().to_camera(render_w as f32 / render_h as f32);
         while render_steps.load(Ordering::Relaxed) < TOTAL_STEPS {
             tokio::time::sleep(Duration::from_millis(33)).await;
-            let Some(splats) = view.latest() else { continue };
+            let Some(splats) = view.latest() else {
+                continue;
+            };
             let scene = SceneInput {
                 splats: Some(&splats),
                 points: &points,
                 frusta: &frusta,
                 show_overlay: overlay,
             };
-            match viewer.render_scene(scene, &camera, render_w, render_h).await {
+            match viewer
+                .render_scene(scene, &camera, render_w, render_h)
+                .await
+            {
                 Ok(_) => {
                     let n = render_frames.fetch_add(1, Ordering::Relaxed) + 1;
                     *render_progress.lock().unwrap() = Instant::now();
@@ -171,7 +180,10 @@ async fn training_and_viewer_progress_concurrently() {
     let frames = frames.load(Ordering::Relaxed);
     let steps = steps.load(Ordering::Relaxed);
     eprintln!("[repro] finished: {steps} steps, {frames} frames");
-    assert!(steps >= TOTAL_STEPS, "training did not finish: {steps} steps");
+    assert!(
+        steps >= TOTAL_STEPS,
+        "training did not finish: {steps} steps"
+    );
     assert!(
         frames >= 30,
         "viewer rendered only {frames} frames alongside training"
