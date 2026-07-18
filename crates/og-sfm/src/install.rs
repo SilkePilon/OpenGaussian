@@ -128,8 +128,20 @@ pub enum InstallError {
     Verify(String),
     #[error("installation cancelled")]
     Cancelled,
+    #[error("another installation is already running")]
+    Busy,
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+static INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        INSTALL_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
 }
 
 pub fn install(
@@ -138,6 +150,10 @@ pub fn install(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
 ) -> Result<(), InstallError> {
+    if INSTALL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return Err(InstallError::Busy);
+    }
+    let _guard = InFlightGuard;
     std::fs::create_dir_all(dest)?;
     ensure_micromamba(dest, progress)?;
     if cancel.load(Ordering::Relaxed) {
@@ -166,7 +182,12 @@ fn ensure_micromamba(dest: &Path, progress: &mut dyn FnMut(String)) -> Result<()
     let url = micromamba_url(arch)
         .ok_or_else(|| InstallError::Download(format!("unsupported architecture {arch}")))?;
     progress("Downloading micromamba…".to_owned());
-    let response = ureq::get(url)
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(300))
+        .build();
+    let response = agent
+        .get(url)
         .call()
         .map_err(|e| InstallError::Download(e.to_string()))?;
     let mut bytes = Vec::new();
@@ -206,42 +227,61 @@ fn solve_env(
         .stderr(Stdio::piped())
         .spawn()?;
 
-    let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let stderr_thread = std::thread::spawn(move || {
-        let mut lines = Vec::new();
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            lines.push(line);
-        }
-        lines
-    });
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(InstallError::Cancelled);
-        }
-        if tail.len() >= 40 {
-            tail.pop_front();
-        }
-        tail.push_back(line.clone());
-        progress(line);
-    }
-    let stderr_lines = stderr_thread.join().unwrap_or_default();
-    let status = child.wait()?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err(InstallError::Cancelled);
-    }
-    if !status.success() {
-        tail.extend(stderr_lines.into_iter().rev().take(20).rev());
-        let log_tail = tail.into_iter().collect::<Vec<_>>().join("\n");
-        return Err(match variant {
-            Variant::Cuda => InstallError::CudaSolveFailed { log_tail },
-            Variant::Cpu => InstallError::SolveFailed { log_tail },
+    let child_id = child.id();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = Command::new("kill")
+                        .args(["-9", &child_id.to_string()])
+                        .status();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
         });
-    }
-    Ok(())
+        let result = (|| {
+            let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+            let stdout = child.stdout.take().expect("piped stdout");
+            let stderr = child.stderr.take().expect("piped stderr");
+            let stderr_thread = std::thread::spawn(move || {
+                let mut lines = Vec::new();
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    lines.push(line);
+                }
+                lines
+            });
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(InstallError::Cancelled);
+                }
+                if tail.len() >= 40 {
+                    tail.pop_front();
+                }
+                tail.push_back(line.clone());
+                progress(line);
+            }
+            let stderr_lines = stderr_thread.join().unwrap_or_default();
+            let status = child.wait()?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(InstallError::Cancelled);
+            }
+            if !status.success() {
+                tail.extend(stderr_lines.into_iter().rev().take(20).rev());
+                let log_tail = tail.into_iter().collect::<Vec<_>>().join("\n");
+                return Err(match variant {
+                    Variant::Cuda => InstallError::CudaSolveFailed { log_tail },
+                    Variant::Cpu => InstallError::SolveFailed { log_tail },
+                });
+            }
+            Ok(())
+        })();
+        done.store(true, Ordering::Relaxed);
+        result
+    })
 }
 
 fn link_and_verify(dest: &Path) -> Result<(), InstallError> {
@@ -382,6 +422,25 @@ mod tests {
         make_executable(&mm);
         ensure_micromamba(tmp.path(), &mut |_| {}).unwrap();
         assert_eq!(std::fs::read(&mm).unwrap(), b"#!/bin/sh\nexit 0\n");
+    }
+
+    #[test]
+    fn install_rejects_concurrent_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mm = tmp.path().join("micromamba");
+        std::fs::write(&mm, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+        make_executable(&mm);
+        let dest = tmp.path().to_path_buf();
+        let first = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            install(&dest, Variant::Cpu, &cancel, &mut |_| {})
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let cancel = AtomicBool::new(false);
+        let second = install(tmp.path(), Variant::Cpu, &cancel, &mut |_| {});
+        assert!(matches!(second, Err(InstallError::Busy)));
+        let first = first.join().unwrap();
+        assert!(matches!(first, Err(InstallError::SolveFailed { .. })));
     }
 
     #[test]

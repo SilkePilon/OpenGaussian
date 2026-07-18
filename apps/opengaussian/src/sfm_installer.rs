@@ -188,7 +188,7 @@ fn build_choose_page(
     buttons.append(&skip_btn);
     buttons.append(&install_btn);
 
-    let description = match existing {
+    let mut description = match existing {
         Some(meta) => format!(
             "A {} build is installed in {}. Reinstalling replaces it.",
             meta.variant,
@@ -198,6 +198,9 @@ fn build_choose_page(
                  OpenGaussian can download them for you."
             .to_owned(),
     };
+    if std::env::var_os("OPENGAUSSIAN_SFM_DIR").is_some() {
+        description.push_str(" Note: OPENGAUSSIAN_SFM_DIR is set and overrides installed tools.");
+    }
     let content = gtk::Box::new(gtk::Orientation::Vertical, 18);
     content.append(&list);
     content.append(&buttons);

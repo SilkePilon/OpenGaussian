@@ -50,9 +50,9 @@ Adw dialog with three stacked pages:
 
 Rust port of `scripts/fetch-sfm.sh`:
 
-1. Download micromamba via `ureq` from
-   `https://micro.mamba.pm/api/micromamba/{linux-64|linux-aarch64}/latest`,
-   extract `bin/micromamba` from the tar.bz2 payload, mark executable.
+1. Download the micromamba static binary via `ureq` from
+   `https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-linux-{64|aarch64}`,
+   write it to `<dest>/micromamba`, mark executable.
 2. Run `micromamba create -y -r <root> -p <env> -c conda-forge
    colmap=*=<variant>* glomap=*=<cuda|cpu>*`  (GLOMAP follows the variant:
    cuda builds accelerate its global-positioning bundle adjustment),
@@ -101,7 +101,7 @@ shadows a stale repo `vendor/sfm` install.
 
 ## Error handling
 
-- micromamba download failure: Failed page with the HTTP/extract error and
+- micromamba download failure: Failed page with the HTTP error and
   Retry.
 - Solve failure on CPU variant: Failed page (no further fallback).
 - Cancel: child killed, partial env left on disk; a later install re-runs
