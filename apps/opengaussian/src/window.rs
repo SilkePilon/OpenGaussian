@@ -7,7 +7,7 @@ use adw::subclass::prelude::*;
 use glib::clone;
 use og_core::pipeline::{Pipeline, Stage, StageStatus};
 use og_core::project::Project;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 mod imp {
@@ -27,6 +27,9 @@ mod imp {
         pub viewer_window: RefCell<Option<adw::Window>>,
         pub project: RefCell<Option<Rc<RefCell<Project>>>>,
         pub train_session: Rc<RefCell<Option<og_train::TrainSession>>>,
+        pub splat_editor: Rc<RefCell<Option<crate::splat_editor::SplatEditor>>>,
+        pub splats_editable: Cell<bool>,
+        pub cleanup_bar: RefCell<Option<crate::viewer_window::CleanupBar>>,
     }
 
     #[glib::object_subclass]
@@ -125,6 +128,26 @@ mod imp {
                 }
             ));
 
+            self.viewport.connect_shape_captured(clone!(
+                #[weak]
+                obj,
+                move |shape, cam, viewport_px, mode| {
+                    let editor = obj.splat_editor();
+                    let applied = match editor.borrow_mut().as_mut() {
+                        Some(editor) => {
+                            editor.state.apply_shape(&shape, &cam, viewport_px, mode);
+                            true
+                        }
+                        None => false,
+                    };
+                    if applied {
+                        obj.cleanup_changed();
+                    } else {
+                        obj.ensure_cleanup_session();
+                    }
+                }
+            ));
+
             let welcome = crate::welcome::Welcome::new();
             self.main_stack
                 .set_transition_type(gtk::StackTransitionType::Crossfade);
@@ -203,6 +226,8 @@ impl Window {
         });
         self.set_title(Some(&format!("{} — OpenGaussian", project.meta.name)));
         self.imp().train_session.borrow_mut().take();
+        self.discard_cleanup_session();
+        self.set_splats_editable(false);
         let resume_at = Pipeline::from_project(&project).first_pending();
         *self.imp().project.borrow_mut() = Some(Rc::new(RefCell::new(project)));
         self.refresh_stage_statuses();
@@ -266,6 +291,96 @@ impl Window {
 
     pub fn train_session(&self) -> Rc<RefCell<Option<og_train::TrainSession>>> {
         self.imp().train_session.clone()
+    }
+
+    pub fn splats_editable(&self) -> bool {
+        self.imp().splats_editable.get()
+    }
+
+    pub fn set_splats_editable(&self, editable: bool) {
+        self.imp().splats_editable.set(editable);
+        if !editable {
+            self.discard_cleanup_session();
+        }
+        self.refresh_cleanup_bar();
+    }
+
+    pub fn splat_editor(&self) -> Rc<RefCell<Option<crate::splat_editor::SplatEditor>>> {
+        self.imp().splat_editor.clone()
+    }
+
+    fn refresh_cleanup_bar(&self) {
+        if let Some(bar) = self.imp().cleanup_bar.borrow().as_ref() {
+            bar.refresh(self);
+        }
+    }
+
+    pub fn ensure_cleanup_session(&self) {
+        if self.imp().splat_editor.borrow().is_some() {
+            return;
+        }
+        let Some(view) = self.train_session().borrow().as_ref().map(|s| s.splats()) else {
+            return;
+        };
+        let Some(splats) = view.latest() else {
+            self.show_toast("No splats to clean up yet");
+            return;
+        };
+        let splats = splats.bake_min_scale();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let means_splats = splats.clone();
+        crate::runtime().spawn(async move {
+            let _ = tx.send(og_train::splat_means(&means_splats).await);
+        });
+        let win = self.clone();
+        glib::spawn_future_local(async move {
+            let Some(result) = rx.recv().await else {
+                return;
+            };
+            match result {
+                Ok(means) => {
+                    let means: Vec<glam::Vec3> = means;
+                    *win.imp().splat_editor.borrow_mut() = Some(crate::splat_editor::SplatEditor {
+                        base: splats,
+                        state: crate::splat_editor::SelectionState::new(means),
+                    });
+                    win.cleanup_changed();
+                }
+                Err(e) => {
+                    tracing::error!("cleanup snapshot failed: {e:#}");
+                    win.show_toast("Could not read the model for cleanup");
+                    win.viewport().set_active_tool(None);
+                    win.refresh_cleanup_bar();
+                }
+            }
+        });
+    }
+
+    pub fn cleanup_changed(&self) {
+        let render = self
+            .imp()
+            .splat_editor
+            .borrow()
+            .as_ref()
+            .map(|e| e.render_splats());
+        self.viewport().set_edited_splats(render);
+        self.refresh_cleanup_bar();
+    }
+
+    pub fn discard_cleanup_session(&self) {
+        self.imp().splat_editor.borrow_mut().take();
+        self.viewport().set_edited_splats(None);
+        self.viewport().set_active_tool(None);
+        self.refresh_cleanup_bar();
+    }
+
+    pub fn cleanup_export_splats(&self) -> Option<og_train::Splats> {
+        self.imp()
+            .splat_editor
+            .borrow()
+            .as_ref()
+            .filter(|e| e.state.has_edits())
+            .map(|e| e.export_splats())
     }
 
     pub fn refresh_scene_overlay(&self) {
