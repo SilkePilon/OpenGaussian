@@ -48,6 +48,16 @@ pub fn present(win: &crate::window::Window) {
         viewport,
         move |btn| viewport.set_show_frusta(btn.is_active())
     ));
+    let splats_btn = gtk::ToggleButton::new();
+    splats_btn.set_icon_name("weather-fog-symbolic");
+    splats_btn.set_tooltip_text(Some("Show splats"));
+    splats_btn.set_active(viewport.show_splats());
+    splats_btn.connect_toggled(clone!(
+        #[weak]
+        viewport,
+        move |btn| viewport.set_show_splats(btn.is_active())
+    ));
+    header.pack_start(&splats_btn);
     header.pack_start(&points_btn);
     header.pack_start(&poses_btn);
 

@@ -84,9 +84,10 @@ mod imp {
         pub burn_device: RefCell<Option<burn_wgpu::WgpuDevice>>,
         pub points: RefCell<Arc<Vec<PointVertex>>>,
         pub frusta: RefCell<Arc<Vec<FrustumLines>>>,
-        /// Overlay visibility toggles (viewer-window header buttons).
+        /// Layer visibility toggles (viewer-window header buttons).
         pub show_points: Cell<bool>,
         pub show_frusta: Cell<bool>,
+        pub show_splats: Cell<bool>,
         pub splat_view: RefCell<Option<SplatView>>,
         /// Boxed: `Splats` is 64-byte aligned, above the 16-byte limit
         /// GObject instance private data supports.
@@ -129,6 +130,7 @@ mod imp {
             self.gpu_available.set(true);
             self.show_points.set(true);
             self.show_frusta.set(true);
+            self.show_splats.set(true);
             self.needs_render.set(true);
 
             self.spawn_render_task();
@@ -335,11 +337,16 @@ mod imp {
             };
 
             let splats = self
-                .splat_view
-                .borrow()
-                .as_ref()
-                .and_then(|view| view.latest())
-                .or_else(|| self.debug_splats.borrow().as_deref().cloned());
+                .show_splats
+                .get()
+                .then(|| {
+                    self.splat_view
+                        .borrow()
+                        .as_ref()
+                        .and_then(|view| view.latest())
+                        .or_else(|| self.debug_splats.borrow().as_deref().cloned())
+                })
+                .flatten();
             let points = if self.show_points.get() {
                 self.points.borrow().clone()
             } else {
@@ -567,6 +574,16 @@ impl Viewport {
 
     pub fn show_frusta(&self) -> bool {
         self.imp().show_frusta.get()
+    }
+
+    /// Show or hide the splat layer (live training view / debug splats).
+    pub fn set_show_splats(&self, show: bool) {
+        self.imp().show_splats.set(show);
+        self.imp().needs_render.set(true);
+    }
+
+    pub fn show_splats(&self) -> bool {
+        self.imp().show_splats.get()
     }
 
     /// Attach a live training splat view; the viewport polls `latest()` every
