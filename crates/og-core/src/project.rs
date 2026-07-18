@@ -103,6 +103,26 @@ impl Project {
     pub fn database_path(&self) -> PathBuf {
         self.dir.join("colmap.db")
     }
+
+    /// Delete the project's on-disk artifacts inside `dir`: the manifest,
+    /// images, sparse model, checkpoints, and SfM database. Projects are
+    /// created directly in a user-chosen directory, so unrelated files and
+    /// the directory itself are left alone. Missing pieces are ignored.
+    pub fn delete_artifacts(dir: &Path) -> std::io::Result<()> {
+        fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
+            match result {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+        for file in ["project.json", "project.json.tmp", "colmap.db"] {
+            ignore_missing(std::fs::remove_file(dir.join(file)))?;
+        }
+        for subdir in ["images", "sparse", "checkpoints"] {
+            ignore_missing(std::fs::remove_dir_all(dir.join(subdir)))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -119,6 +139,30 @@ mod tests {
         assert!(p.dir.join("project.json").is_file());
         assert_eq!(p.meta.name, "Scan 1");
         assert_eq!(p.meta.version, 1);
+    }
+
+    #[test]
+    fn delete_artifacts_spares_unrelated_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Project::create(tmp.path(), "x").unwrap();
+        std::fs::write(p.database_path(), b"db").unwrap();
+        std::fs::write(tmp.path().join("notes.txt"), b"mine").unwrap();
+
+        Project::delete_artifacts(tmp.path()).unwrap();
+
+        assert!(!p.dir.join("project.json").exists());
+        assert!(!p.images_dir().exists());
+        assert!(!p.sparse_dir().exists());
+        assert!(!p.checkpoints_dir().exists());
+        assert!(!p.database_path().exists());
+        // The folder itself and unrelated files survive.
+        assert!(tmp.path().join("notes.txt").is_file());
+    }
+
+    #[test]
+    fn delete_artifacts_ignores_missing_pieces() {
+        let tmp = tempfile::tempdir().unwrap();
+        Project::delete_artifacts(tmp.path()).unwrap();
     }
 
     #[test]

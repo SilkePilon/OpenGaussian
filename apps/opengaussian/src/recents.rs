@@ -24,6 +24,12 @@ pub fn push(mut entries: Vec<RecentEntry>, entry: RecentEntry) -> Vec<RecentEntr
     entries
 }
 
+/// Drop any entry whose path is `path`.
+pub fn remove_path(mut entries: Vec<RecentEntry>, path: &Path) -> Vec<RecentEntry> {
+    entries.retain(|e| e.path != path);
+    entries
+}
+
 /// Load entries from `file`; missing or unparseable content yields an empty list.
 pub fn load_from(file: &Path) -> Vec<RecentEntry> {
     let Ok(raw) = std::fs::read_to_string(file) else {
@@ -57,6 +63,15 @@ pub fn load() -> Vec<RecentEntry> {
 pub fn add(entry: RecentEntry) {
     let file = recents_file();
     let entries = push(load_from(&file), entry);
+    if let Err(e) = save_to(&file, &entries) {
+        tracing::warn!("failed to save recent projects to {}: {e}", file.display());
+    }
+}
+
+/// Remove any entry at `path` from the list. Failures are logged, not fatal.
+pub fn remove(path: &Path) {
+    let file = recents_file();
+    let entries = remove_path(load_from(&file), path);
     if let Err(e) = save_to(&file, &entries) {
         tracing::warn!("failed to save recent projects to {}: {e}", file.display());
     }
@@ -104,6 +119,16 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0], entry("B2", "/b"));
         assert_eq!(list[1], entry("A", "/a"));
+    }
+
+    #[test]
+    fn remove_path_drops_only_the_matching_entry() {
+        let list = vec![entry("A", "/a"), entry("B", "/b")];
+        let list = remove_path(list, Path::new("/a"));
+        assert_eq!(list, vec![entry("B", "/b")]);
+        // Removing an absent path is a no-op.
+        let list = remove_path(list, Path::new("/nope"));
+        assert_eq!(list, vec![entry("B", "/b")]);
     }
 
     #[test]

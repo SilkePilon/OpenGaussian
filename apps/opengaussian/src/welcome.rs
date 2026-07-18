@@ -14,7 +14,12 @@ mod imp {
     use super::*;
 
     #[derive(Default)]
-    pub struct Welcome;
+    pub struct Welcome {
+        /// "Recent Projects" heading + list; rebuilt on every map so the
+        /// list stays current and rows can be removed/deleted in place.
+        pub recents_heading: gtk::Label,
+        pub recents_list: gtk::ListBox,
+    }
 
     #[glib::object_subclass]
     impl ObjectSubclass for Welcome {
@@ -66,33 +71,19 @@ mod imp {
             vbox.set_halign(gtk::Align::Center);
             vbox.append(&buttons);
 
-            let recents = crate::recents::load();
-            if !recents.is_empty() {
-                let list = gtk::ListBox::new();
-                list.add_css_class("boxed-list");
-                list.set_selection_mode(gtk::SelectionMode::None);
-                list.set_size_request(400, -1);
-                for entry in recents {
-                    let row = adw::ActionRow::builder()
-                        .title(&entry.name)
-                        .subtitle(entry.path.display().to_string())
-                        .activatable(true)
-                        .build();
-                    row.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
-                    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-                    row.connect_activated(clone!(
-                        #[weak]
-                        obj,
-                        move |_| obj.open_project_at(&entry.path)
-                    ));
-                    list.append(&row);
-                }
-                let label = gtk::Label::new(Some("Recent Projects"));
-                label.add_css_class("heading");
-                label.set_halign(gtk::Align::Start);
-                vbox.append(&label);
-                vbox.append(&list);
-            }
+            self.recents_heading.set_text("Recent Projects");
+            self.recents_heading.add_css_class("heading");
+            self.recents_heading.set_halign(gtk::Align::Start);
+            self.recents_list.add_css_class("boxed-list");
+            self.recents_list
+                .set_selection_mode(gtk::SelectionMode::None);
+            self.recents_list.set_size_request(400, -1);
+            vbox.append(&self.recents_heading);
+            vbox.append(&self.recents_list);
+
+            // Rebuild whenever the welcome view is shown: picks up new
+            // entries and reflects removals/deletions immediately.
+            obj.connect_map(|obj| obj.rebuild_recents());
 
             let status = adw::StatusPage::builder()
                 .title("OpenGaussian")
@@ -181,6 +172,109 @@ impl Welcome {
     fn open_project_at(&self, path: &Path) {
         let Some(win) = self.window() else { return };
         open_into_window(&win, path);
+    }
+
+    /// Rebuild the recent-projects list from disk; hides the section when
+    /// the list is empty.
+    fn rebuild_recents(&self) {
+        let imp = self.imp();
+        imp.recents_list.remove_all();
+        let recents = crate::recents::load();
+        let visible = !recents.is_empty();
+        imp.recents_heading.set_visible(visible);
+        imp.recents_list.set_visible(visible);
+        for entry in recents {
+            let row = adw::ActionRow::builder()
+                .title(&entry.name)
+                .subtitle(entry.path.display().to_string())
+                .activatable(true)
+                .build();
+            row.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
+
+            let delete_btn = gtk::Button::from_icon_name("user-trash-symbolic");
+            delete_btn.add_css_class("flat");
+            delete_btn.set_valign(gtk::Align::Center);
+            delete_btn.set_tooltip_text(Some("Delete Project…"));
+            let entry_for_delete = entry.clone();
+            delete_btn.connect_clicked(clone!(
+                #[weak(rename_to = welcome)]
+                self,
+                move |_| welcome.confirm_delete(entry_for_delete.clone())
+            ));
+            row.add_suffix(&delete_btn);
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+
+            row.connect_activated(clone!(
+                #[weak(rename_to = welcome)]
+                self,
+                move |_| welcome.open_project_at(&entry.path)
+            ));
+            imp.recents_list.append(&row);
+        }
+    }
+
+    /// Ask what to do with a recent project: drop it from the list, or
+    /// also delete its files from disk.
+    fn confirm_delete(&self, entry: crate::recents::RecentEntry) {
+        let Some(win) = self.window() else { return };
+        let alert = adw::AlertDialog::builder()
+            .heading(format!("Delete “{}”?", entry.name))
+            .body(format!(
+                "Deleting files permanently removes this project's images, \
+                 poses, and checkpoints from disk. Other files in {} are \
+                 kept. This cannot be undone.",
+                entry.path.display()
+            ))
+            .close_response("cancel")
+            .default_response("cancel")
+            .build();
+        alert.add_responses(&[
+            ("cancel", "Cancel"),
+            ("remove", "Remove from List"),
+            ("delete", "Delete Files"),
+        ]);
+        alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+
+        let welcome = self.clone();
+        glib::spawn_future_local(async move {
+            match alert.choose_future(Some(&win)).await.as_str() {
+                "remove" => {
+                    crate::recents::remove(&entry.path);
+                    win.show_toast(&format!("Removed “{}” from the list", entry.name));
+                    welcome.rebuild_recents();
+                }
+                "delete" => welcome.delete_project(entry),
+                _ => {}
+            }
+        });
+    }
+
+    /// Delete the project's files on the blocking pool, then drop it from
+    /// the recents list. On failure the entry stays so the user can retry.
+    fn delete_project(&self, entry: crate::recents::RecentEntry) {
+        let Some(win) = self.window() else { return };
+        let path = entry.path.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::runtime().spawn_blocking(move || {
+            let _ = tx.send(og_core::project::Project::delete_artifacts(&path));
+        });
+        let welcome = self.clone();
+        glib::spawn_future_local(async move {
+            let Some(result) = rx.recv().await else {
+                return;
+            };
+            match result {
+                Ok(()) => {
+                    crate::recents::remove(&entry.path);
+                    win.show_toast(&format!("Deleted “{}”", entry.name));
+                }
+                Err(e) => {
+                    tracing::error!("project delete failed: {e}");
+                    win.show_error_toast(&format!("Could not delete project: {e}"));
+                }
+            }
+            welcome.rebuild_recents();
+        });
     }
 }
 
