@@ -65,8 +65,9 @@ writes.
 - `delete_rows(splats: &Splats, remove: &[u32]) -> Splats` — gathers the kept
   rows of every per-splat tensor into a new `Splats`.
 - `tint_rows(splats: &Splats, indices: &[u32], color: [f32; 3]) -> Splats` —
-  clones the SH tensor and scatters the highlight color into the DC band of
-  the given rows only; other bands untouched.
+  clones the SH tensor and renders the given rows flat orange: the DC band is
+  set to the highlight color and the higher SH bands are zeroed so
+  view-dependent color cannot mask the highlight.
 - GPU tests (ignored by default, same pattern as existing e2e_gpu tests)
   verify row counts and values.
 
@@ -115,8 +116,9 @@ an edit session with edits exists; otherwise unchanged.
 ## Performance notes
 
 - CPU selection over 3M splats with prefilter: a few ms in release builds.
-- Tint rebuild is throttled to the render tick (≤ ~30/s) and touches only
-  the DC coefficients, so brush-paint drags stay smooth.
+- Tint rebuild is throttled to the render tick (≤ ~30/s) and only rewrites
+  the SH tensor of selected rows (DC set, higher bands zeroed), so
+  brush-paint drags stay smooth.
 
 ## Testing
 

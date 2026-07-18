@@ -663,7 +663,7 @@ impl TrainPanel {
         if let Some(session) = win.train_session().borrow().as_ref() {
             session.stop();
         }
-        win.set_splats_editable(false);
+        win.set_splats_editable(win.train_session().borrow().is_some());
         if imp.last_iter.get() > 0 {
             self.persist_train_state(&win, "stopped");
         }
@@ -734,7 +734,7 @@ impl TrainPanel {
         imp.running.set(false);
         imp.paused.set(false);
         if let Some(win) = self.window() {
-            win.set_splats_editable(false);
+            win.set_splats_editable(win.train_session().borrow().is_some());
             win.refresh_stage_statuses();
         }
         self.refresh_idle_state();

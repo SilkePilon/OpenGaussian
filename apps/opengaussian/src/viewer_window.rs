@@ -23,10 +23,12 @@ impl CleanupBar {
             .as_ref()
             .map(|e| (e.state.selection_len(), e.state.has_edits()))
             .unwrap_or((0, false));
-        for (_, btn) in &self.tools {
+        let active = win.viewport().active_tool();
+        for (tool, btn) in &self.tools {
             btn.set_sensitive(editable);
-            if !editable {
-                btn.set_active(false);
+            let should_be_active = active == Some(*tool);
+            if btn.is_active() != should_be_active {
+                btn.set_active(should_be_active);
             }
         }
         self.invert.set_sensitive(editable && editor.is_some());
@@ -34,11 +36,23 @@ impl CleanupBar {
         self.undo.set_sensitive(editable && edits);
         self.delete.set_sensitive(editable && selection > 0);
         self.delete.set_tooltip_text(Some(&if selection > 0 {
-            format!("Delete {selection} splats")
+            format!("Delete {} splats", thousands(selection))
         } else {
             "Delete selected splats".to_string()
         }));
     }
+}
+
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn layer_toggle(

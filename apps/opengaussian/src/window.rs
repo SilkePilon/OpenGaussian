@@ -29,6 +29,7 @@ mod imp {
         pub train_session: Rc<RefCell<Option<og_train::TrainSession>>>,
         pub splat_editor: Rc<RefCell<Option<crate::splat_editor::SplatEditor>>>,
         pub splats_editable: Cell<bool>,
+        pub cleanup_epoch: Cell<u64>,
         pub cleanup_bar: RefCell<Option<crate::viewer_window::CleanupBar>>,
     }
 
@@ -300,6 +301,8 @@ impl Window {
     pub fn set_splats_editable(&self, editable: bool) {
         self.imp().splats_editable.set(editable);
         if !editable {
+            let imp = self.imp();
+            imp.cleanup_epoch.set(imp.cleanup_epoch.get() + 1);
             self.discard_cleanup_session();
         }
         self.refresh_cleanup_bar();
@@ -332,11 +335,15 @@ impl Window {
         crate::runtime().spawn(async move {
             let _ = tx.send(og_train::splat_means(&means_splats).await);
         });
+        let epoch = self.imp().cleanup_epoch.get();
         let win = self.clone();
         glib::spawn_future_local(async move {
             let Some(result) = rx.recv().await else {
                 return;
             };
+            if win.imp().cleanup_epoch.get() != epoch || !win.splats_editable() {
+                return;
+            }
             match result {
                 Ok(means) => {
                     let means: Vec<glam::Vec3> = means;
@@ -368,6 +375,8 @@ impl Window {
     }
 
     pub fn discard_cleanup_session(&self) {
+        let imp = self.imp();
+        imp.cleanup_epoch.set(imp.cleanup_epoch.get() + 1);
         self.imp().splat_editor.borrow_mut().take();
         self.viewport().set_edited_splats(None);
         self.viewport().set_active_tool(None);
