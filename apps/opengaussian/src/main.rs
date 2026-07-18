@@ -2,6 +2,8 @@ mod app;
 mod chart_data;
 mod metrics_chart;
 mod recents;
+#[allow(dead_code)]
+mod splat_editor;
 mod stages;
 mod step_indicator;
 mod viewer_window;
