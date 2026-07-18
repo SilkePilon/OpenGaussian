@@ -1,3 +1,4 @@
+pub mod edit;
 pub mod session;
 pub mod settings;
 
