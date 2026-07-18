@@ -77,7 +77,8 @@ pub fn present(win: &crate::window::Window) {
     choose.install_btn.connect_clicked(clone!(
         #[weak]
         stack,
-        move |_| {
+        move |btn| {
+            btn.set_sensitive(false);
             let variant = if cuda_check.as_ref().is_some_and(|c| c.is_active()) {
                 Variant::Cuda
             } else {
@@ -89,6 +90,7 @@ pub fn present(win: &crate::window::Window) {
                 stack.clone(),
                 install_progress.clone(),
                 install_done.clone(),
+                btn.clone(),
                 install_dest.clone(),
                 variant,
                 install_flag.clone(),
@@ -98,11 +100,13 @@ pub fn present(win: &crate::window::Window) {
     ));
 
     let flag = cancel_flag.clone();
+    let retry_install_btn = choose.install_btn.clone();
     done.retry_btn.connect_clicked(clone!(
         #[weak]
         stack,
         move |_| {
             flag.store(false, Ordering::Relaxed);
+            retry_install_btn.set_sensitive(true);
             stack.set_visible_child_name("choose");
         }
     ));
@@ -310,6 +314,7 @@ fn run_install(
     stack: gtk::Stack,
     progress: ProgressPage,
     done: DonePage,
+    install_btn: gtk::Button,
     dest: std::path::PathBuf,
     variant: Variant,
     cancel: Arc<AtomicBool>,
@@ -358,6 +363,7 @@ fn run_install(
             }
             Err(InstallError::Cancelled) => {
                 stack.set_visible_child_name("choose");
+                install_btn.set_sensitive(true);
                 progress.cancel_btn.set_sensitive(true);
                 cancel.store(false, Ordering::Relaxed);
             }
@@ -370,6 +376,7 @@ fn run_install(
                     stack,
                     progress,
                     done,
+                    install_btn,
                     dest,
                     Variant::Cpu,
                     cancel,

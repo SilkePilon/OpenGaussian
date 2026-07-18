@@ -227,15 +227,17 @@ fn solve_env(
         .stderr(Stdio::piped())
         .spawn()?;
 
-    let child_id = child.id();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let child = std::sync::Mutex::new(child);
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = Command::new("kill")
-                        .args(["-9", &child_id.to_string()])
-                        .status();
+                    if let Ok(mut child) = child.lock() {
+                        let _ = child.kill();
+                    }
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
@@ -243,8 +245,6 @@ fn solve_env(
         });
         let result = (|| {
             let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-            let stdout = child.stdout.take().expect("piped stdout");
-            let stderr = child.stderr.take().expect("piped stderr");
             let stderr_thread = std::thread::spawn(move || {
                 let mut lines = Vec::new();
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -254,8 +254,10 @@ fn solve_env(
             });
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Ok(mut child) = child.lock() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     return Err(InstallError::Cancelled);
                 }
                 if tail.len() >= 40 {
@@ -265,7 +267,7 @@ fn solve_env(
                 progress(line);
             }
             let stderr_lines = stderr_thread.join().unwrap_or_default();
-            let status = child.wait()?;
+            let status = child.lock().unwrap().wait()?;
             if cancel.load(Ordering::Relaxed) {
                 return Err(InstallError::Cancelled);
             }
