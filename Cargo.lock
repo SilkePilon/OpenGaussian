@@ -8134,6 +8134,7 @@ dependencies = [
  "og-io",
  "og-sfm",
  "og-train",
+ "og-viewer",
  "tempfile",
  "tokio",
  "tokio-util",

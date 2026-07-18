@@ -1,10 +1,12 @@
 //! Async wgpu viewport widget.
 //!
 //! A `gtk::Widget` subclass that shows the 3D scene (splats, sparse points,
-//! camera frusta) rendered off the GTK main thread. A single render task on
-//! [`crate::runtime`] owns the [`og_viewer::Viewer`] (one per process — its
-//! `Viewer::new` also calls `burn_init_device`, which must happen before any
-//! training starts). Each frame-clock tick sends at most one render request
+//! camera frusta) rendered off the GTK main thread. A single render loop on
+//! a dedicated OS thread owns the [`og_viewer::Viewer`] (one per process —
+//! its `Viewer::new` also calls `burn_init_device`, which must happen before
+//! any training starts; the dedicated thread keeps cubecl's thread-derived
+//! stream id stable, see `spawn_render_task`). Each frame-clock tick sends
+//! at most one render request
 //! (camera rig + size + scene snapshot) over an mpsc channel; finished
 //! [`RgbaFrame`]s come back on another channel drained with
 //! `glib::spawn_future_local` and are displayed as a `gdk::MemoryTexture`.
@@ -166,39 +168,58 @@ mod imp {
 
             // The Viewer is created eagerly: this is the process-wide burn
             // device warm-up that must precede any training session.
-            crate::runtime().spawn(async move {
-                let mut viewer = match Viewer::new().await {
-                    Ok(viewer) => viewer,
-                    Err(e) => {
-                        tracing::error!("viewer init failed: {e:#}");
-                        let _ = evt_tx.send(RenderEvent::GpuUnavailable(format!("{e:#}")));
-                        return;
-                    }
-                };
-                let _ = evt_tx.send(RenderEvent::Ready(
-                    viewer.burn_device().clone(),
-                    viewer.adapter_name().to_owned(),
-                ));
-                while let Some(req) = req_rx.recv().await {
-                    let camera = req.rig.to_camera(req.width as f32 / req.height as f32);
-                    let scene = SceneInput {
-                        splats: req.splats.as_ref(),
-                        points: &req.points,
-                        frusta: &req.frusta,
-                        show_overlay: req.show_overlay,
-                    };
-                    let event = match viewer
-                        .render_scene(scene, &camera, req.width, req.height)
-                        .await
-                    {
-                        Ok(frame) => RenderEvent::Frame(frame),
-                        Err(e) => RenderEvent::RenderError(format!("{e:#}")),
-                    };
-                    if evt_tx.send(event).is_err() {
-                        break; // Widget is gone.
-                    }
-                }
-            });
+            //
+            // The render loop runs on ONE dedicated OS thread, not on the
+            // shared tokio pool: cubecl derives its stream id from the
+            // current thread, so a render future migrating across tokio
+            // workers mints a fresh compute stream per hop. The resulting
+            // unplanned cross-stream semaphore dependencies can deadlock
+            // against the trainer inside wgpu's fence lock (observed as the
+            // app freezing — sometimes losing the device — whenever the 3D
+            // view was open during training). One thread = one stable
+            // stream, the same model as brush's own app.
+            let render_thread = std::thread::Builder::new().name("og-render".into());
+            render_thread
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .expect("failed to build render-thread runtime");
+                    rt.block_on(async move {
+                        let mut viewer = match Viewer::new().await {
+                            Ok(viewer) => viewer,
+                            Err(e) => {
+                                tracing::error!("viewer init failed: {e:#}");
+                                let _ = evt_tx.send(RenderEvent::GpuUnavailable(format!("{e:#}")));
+                                return;
+                            }
+                        };
+                        let _ = evt_tx.send(RenderEvent::Ready(
+                            viewer.burn_device().clone(),
+                            viewer.adapter_name().to_owned(),
+                        ));
+                        while let Some(req) = req_rx.recv().await {
+                            let camera = req.rig.to_camera(req.width as f32 / req.height as f32);
+                            let scene = SceneInput {
+                                splats: req.splats.as_ref(),
+                                points: &req.points,
+                                frusta: &req.frusta,
+                                show_overlay: req.show_overlay,
+                            };
+                            let event = match viewer
+                                .render_scene(scene, &camera, req.width, req.height)
+                                .await
+                            {
+                                Ok(frame) => RenderEvent::Frame(frame),
+                                Err(e) => RenderEvent::RenderError(format!("{e:#}")),
+                            };
+                            if evt_tx.send(event).is_err() {
+                                break; // Widget is gone.
+                            }
+                        }
+                    });
+                })
+                .expect("failed to spawn render thread");
 
             let weak = self.obj().downgrade();
             glib::spawn_future_local(async move {

@@ -29,6 +29,9 @@ mod imp {
         pub next_btns: RefCell<Vec<Option<gtk::Button>>>,
         /// Step indicator per stage page (each page shows all four pills).
         pub step_indicators: RefCell<Vec<crate::step_indicator::StepIndicator>>,
+        /// Debug-only typed handle for the OPENGAUSSIAN_AUTORUN repro hook.
+        #[cfg(debug_assertions)]
+        pub train_panel: RefCell<Option<crate::stages::train::TrainPanel>>,
         /// The shared 3D viewport (one per process — it owns the Viewer).
         /// Constructed eagerly (warm-up registers the burn device) but only
         /// parented while the pop-out viewer window is open (Task 3).
@@ -56,10 +59,15 @@ mod imp {
             obj.set_default_size(640, 740);
 
             // --- One wizard page per pipeline stage ---
+            let train_panel = crate::stages::train::TrainPanel::new();
+            #[cfg(debug_assertions)]
+            {
+                *self.train_panel.borrow_mut() = Some(train_panel.clone());
+            }
             let panels: [gtk::Widget; 4] = [
                 crate::stages::import::ImportPanel::new().upcast(),
                 crate::stages::poses::PosesPanel::new().upcast(),
-                crate::stages::train::TrainPanel::new().upcast(),
+                train_panel.upcast(),
                 crate::stages::export::ExportPanel::new().upcast(),
             ];
             let stages = Stage::all();
@@ -165,6 +173,40 @@ mod imp {
                 move |_, _| crate::viewer_window::present(&obj)
             ));
             obj.add_action(&action);
+
+            // Scripted repro (debug builds): OPENGAUSSIAN_AUTORUN=<project>
+            // opens the project, the 3D view, and starts training — the
+            // exact sequence of the reported viewer+training freeze.
+            #[cfg(debug_assertions)]
+            if let Ok(dir) = std::env::var("OPENGAUSSIAN_AUTORUN") {
+                // Main-loop heartbeat: if these lines stop while training
+                // events continue, the GTK main thread is blocked.
+                glib::timeout_add_seconds_local(2, || {
+                    tracing::info!("autorun: main loop alive");
+                    glib::ControlFlow::Continue
+                });
+                glib::timeout_add_seconds_local_once(
+                    2,
+                    clone!(
+                        #[weak]
+                        obj,
+                        move || {
+                            match og_core::project::Project::open(std::path::Path::new(&dir)) {
+                                Ok(project) => obj.set_project(project),
+                                Err(e) => {
+                                    tracing::error!("autorun: could not open {dir}: {e}");
+                                    return;
+                                }
+                            }
+                            crate::viewer_window::present(&obj);
+                            if let Some(panel) = obj.imp().train_panel.borrow().as_ref() {
+                                tracing::info!("autorun: starting training");
+                                panel.debug_start();
+                            }
+                        }
+                    ),
+                );
+            }
         }
     }
 

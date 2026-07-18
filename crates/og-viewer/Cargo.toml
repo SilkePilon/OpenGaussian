@@ -13,6 +13,7 @@ colmap-reader = { workspace = true }
 glam = { workspace = true }
 og-train = { path = "../og-train" }
 pollster = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 wgpu = { workspace = true }
 

@@ -13,11 +13,19 @@ publish = false
 name = "pipeline"
 path = "pipeline.rs"
 
+# Concurrency repro: training + viewer render loop, headless. Run with:
+#   OPENGAUSSIAN_TEST_PROJECT=<project dir> \
+#     cargo test -p tests-e2e --test viewer_train -- --ignored --nocapture
+[[test]]
+name = "viewer_train"
+path = "viewer_train.rs"
+
 [dependencies]
 og-core = { path = "../crates/og-core" }
 og-io = { path = "../crates/og-io" }
 og-sfm = { path = "../crates/og-sfm" }
 og-train = { path = "../crates/og-train" }
+og-viewer = { path = "../crates/og-viewer" }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

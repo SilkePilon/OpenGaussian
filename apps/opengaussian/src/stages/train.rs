@@ -349,6 +349,13 @@ impl TrainPanel {
         Self::default()
     }
 
+    /// Debug-only hook for scripted repros (OPENGAUSSIAN_AUTORUN): starts a
+    /// training run exactly as the Start button would.
+    #[cfg(debug_assertions)]
+    pub fn debug_start(&self) {
+        self.start_run();
+    }
+
     /// The ancestor [`crate::window::Window`], once this widget is rooted.
     fn window(&self) -> Option<crate::window::Window> {
         self.root().and_downcast()
@@ -527,6 +534,10 @@ impl TrainPanel {
                     .set_text(&format!("Training on {views} views"));
             }
             TrainEvent::Step { iter, total } => {
+                #[cfg(debug_assertions)]
+                if iter.is_multiple_of(25) && std::env::var("OPENGAUSSIAN_AUTORUN").is_ok() {
+                    tracing::info!("train step {iter}");
+                }
                 imp.last_iter.set(iter);
                 imp.last_total.set(total);
                 if total > 0 {

@@ -45,6 +45,10 @@ pub struct SceneInput<'a> {
 /// shaders wrote (brush's packed output is already display-referred).
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Give up on a frame readback after this long (the GPU may be saturated by
+/// training; a stuck map must fail the frame, not hang the render task).
+const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Offscreen renderer owning the wgpu device shared with burn.
 pub struct Viewer {
     device: wgpu::Device,
@@ -373,13 +377,36 @@ impl Viewer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        // Blocking wait: the callback fires during (or before) this poll.
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| anyhow::anyhow!("polling device for readback: {e:?}"))?;
-        rx.recv()
-            .context("readback callback dropped")?
-            .context("mapping readback buffer")?;
+        // Wait for the map WITHOUT a blocking `PollType::Wait`: a blocking
+        // wait holds the device fence lock while waiting for the *latest*
+        // fence value — and the trainer's cubecl stream submits to the same
+        // queue concurrently, needing that lock to signal that very value.
+        // That circular wait froze the app whenever the 3D view was open
+        // during training (sometimes escalating to a lost device). A
+        // non-blocking `Poll` in a short async sleep loop advances the
+        // fence and fires the callback with no lock held across the wait.
+        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+        loop {
+            self.device
+                .poll(wgpu::PollType::Poll)
+                .map_err(|e| anyhow::anyhow!("polling device for readback: {e:?}"))?;
+            match rx.try_recv() {
+                Ok(res) => {
+                    res.context("mapping readback buffer")?;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    anyhow::bail!("readback callback dropped");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "readback timed out after {READBACK_TIMEOUT:?}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+        }
 
         let mapped = slice
             .get_mapped_range()
