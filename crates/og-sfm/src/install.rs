@@ -19,6 +19,13 @@ impl Variant {
         }
     }
 
+    pub fn glomap_spec(self) -> &'static str {
+        match self {
+            Self::Cuda => "glomap=*=cuda*",
+            Self::Cpu => "glomap=*=cpu*",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Cuda => "CUDA",
@@ -189,7 +196,12 @@ fn solve_env(
         .arg(dest.join("mamba"))
         .arg("-p")
         .arg(dest.join("env"))
-        .args(["-c", "conda-forge", variant.colmap_spec(), "glomap=*=cpu*"])
+        .args([
+            "-c",
+            "conda-forge",
+            variant.colmap_spec(),
+            variant.glomap_spec(),
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -278,6 +290,8 @@ mod tests {
     fn variant_specs_match_script_globs() {
         assert_eq!(Variant::Cuda.colmap_spec(), "colmap=*=gpu*");
         assert_eq!(Variant::Cpu.colmap_spec(), "colmap=*=cpu*");
+        assert_eq!(Variant::Cuda.glomap_spec(), "glomap=*=cuda*");
+        assert_eq!(Variant::Cpu.glomap_spec(), "glomap=*=cpu*");
     }
 
     #[test]

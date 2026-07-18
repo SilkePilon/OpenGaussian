@@ -54,7 +54,9 @@ Rust port of `scripts/fetch-sfm.sh`:
    `https://micro.mamba.pm/api/micromamba/{linux-64|linux-aarch64}/latest`,
    extract `bin/micromamba` from the tar.bz2 payload, mark executable.
 2. Run `micromamba create -y -r <root> -p <env> -c conda-forge
-   colmap=*=<variant>* glomap=*=cpu*`, streaming stdout/stderr lines to a
+   colmap=*=<variant>* glomap=*=<cuda|cpu>*`  (GLOMAP follows the variant:
+   cuda builds accelerate its global-positioning bundle adjustment),
+   streaming stdout/stderr lines to a
    progress callback.
 3. Symlink `bin/colmap` and `bin/glomap` to the env binaries.
 4. Verify both run `--help` successfully.

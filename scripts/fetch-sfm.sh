@@ -68,10 +68,12 @@ if [ "$VARIANT" = "auto" ]; then
 fi
 
 install_env() {
-  # GLOMAP stays on the cpu build in both cases: its mapper is
-  # Ceres/CPU-bound and the cuda builds only accelerate bundle adjustment.
+  # GLOMAP follows the variant: its global-positioning bundle adjustment
+  # uses CUDA when available (conda-forge build strings: cuda_* / cpu_*).
+  local glomap_variant=cpu
+  [ "$1" = "gpu" ] && glomap_variant=cuda
   "$MAMBA" create -y -r "$MAMBA_ROOT" -p "$ENV_PREFIX" -c conda-forge \
-    "colmap=*=${1}*" 'glomap=*=cpu*'
+    "colmap=*=${1}*" "glomap=*=${glomap_variant}*"
 }
 
 echo "==> Solving/installing colmap (${VARIANT} build) + glomap from conda-forge..."
