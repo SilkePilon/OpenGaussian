@@ -17,24 +17,11 @@ use crate::{RawSplats, SplatView};
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrainEvent {
     Loading,
-    DatasetReady {
-        views: u32,
-    },
-    Step {
-        iter: u32,
-        total: u32,
-    },
-    Refined {
-        splat_count: u32,
-    },
-    Eval {
-        iter: u32,
-        psnr: f32,
-        ssim: f32,
-    },
-    SplatsUpdated {
-        count: u32,
-    },
+    DatasetReady { views: u32 },
+    Step { iter: u32, total: u32 },
+    Refined { splat_count: u32 },
+    Eval { iter: u32, psnr: f32, ssim: f32 },
+    SplatsUpdated { count: u32 },
     Warning(String),
     Done,
     Failed(String),
