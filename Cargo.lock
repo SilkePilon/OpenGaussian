@@ -5961,6 +5961,8 @@ name = "og-sfm"
 version = "0.1.0"
 dependencies = [
  "colmap-reader",
+ "serde",
+ "serde_json",
  "serial_test",
  "tempfile",
  "thiserror 2.0.18",
