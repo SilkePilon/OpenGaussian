@@ -171,6 +171,26 @@ mod imp {
             ));
             obj.add_action(&action);
 
+            let action = gio::SimpleAction::new("install-sfm-tools", None);
+            action.connect_activate(clone!(
+                #[weak]
+                obj,
+                move |_, _| crate::sfm_installer::present(&obj)
+            ));
+            obj.add_action(&action);
+
+            if std::env::var_os("OPENGAUSSIAN_AUTORUN").is_none() {
+                glib::idle_add_local_once(clone!(
+                    #[weak]
+                    obj,
+                    move || {
+                        if og_sfm::discover::find_binaries().is_err() {
+                            crate::sfm_installer::present(&obj);
+                        }
+                    }
+                ));
+            }
+
             #[cfg(debug_assertions)]
             if let Ok(dir) = std::env::var("OPENGAUSSIAN_AUTORUN") {
                 glib::timeout_add_seconds_local(2, || {
@@ -276,6 +296,20 @@ impl Window {
             StageStatus::Running => Some("Waiting for this step to finish"),
             _ => Some("Complete this step first"),
         });
+    }
+
+    pub fn refresh_sfm_state(&self) {
+        let pages = self.imp().stage_pages.borrow();
+        for page in pages.iter() {
+            if let Some(panel) = page
+                .child()
+                .and_downcast::<adw::ToolbarView>()
+                .and_then(|t| t.content())
+                .and_downcast::<crate::stages::poses::PosesPanel>()
+            {
+                panel.refresh_tools_state();
+            }
+        }
     }
 
     pub fn viewport(&self) -> crate::viewport::Viewport {

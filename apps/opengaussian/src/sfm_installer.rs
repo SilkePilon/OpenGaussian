@@ -349,6 +349,7 @@ fn run_install(
         match outcome {
             Ok(()) => {
                 win.show_toast("SfM tools installed");
+                win.refresh_sfm_state();
                 done.show_success(variant, &dest);
                 stack.set_visible_child_name("done");
             }

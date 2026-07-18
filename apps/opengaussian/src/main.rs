@@ -2,7 +2,6 @@ mod app;
 mod chart_data;
 mod metrics_chart;
 mod recents;
-#[allow(dead_code)]
 mod sfm_installer;
 mod splat_editor;
 mod stages;

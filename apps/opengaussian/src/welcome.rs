@@ -87,7 +87,15 @@ mod imp {
                 .build();
 
             let toolbar = adw::ToolbarView::new();
-            toolbar.add_top_bar(&adw::HeaderBar::new());
+            let header = adw::HeaderBar::new();
+            let menu = gio::Menu::new();
+            menu.append(Some("Install SfM Tools…"), Some("win.install-sfm-tools"));
+            let menu_btn = gtk::MenuButton::builder()
+                .icon_name("open-menu-symbolic")
+                .menu_model(&menu)
+                .build();
+            header.pack_end(&menu_btn);
+            toolbar.add_top_bar(&header);
             toolbar.set_content(Some(&status));
             obj.set_child(Some(&toolbar));
         }

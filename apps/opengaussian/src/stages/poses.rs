@@ -142,16 +142,28 @@ mod imp {
                     .build(),
             ));
             check_btn.add_css_class("pill");
-            check_btn.set_halign(gtk::Align::Center);
+            let install_btn = gtk::Button::new();
+            install_btn.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name("folder-download-symbolic")
+                    .label("Install SfM Tools…")
+                    .build(),
+            ));
+            install_btn.add_css_class("pill");
+            install_btn.add_css_class("suggested-action");
+            install_btn.set_action_name(Some("win.install-sfm-tools"));
+            let missing_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            missing_buttons.set_halign(gtk::Align::Center);
+            missing_buttons.append(&install_btn);
+            missing_buttons.append(&check_btn);
             let missing_page = adw::StatusPage::builder()
                 .icon_name("dialog-warning-symbolic")
-                .title("SfM Binaries Not Found")
+                .title("SfM Tools Not Installed")
                 .description(
                     "Pose recovery needs the COLMAP and GLOMAP executables. \
-                     Run scripts/fetch-sfm.sh to download them into vendor/sfm, \
-                     or set $OPENGAUSSIAN_SFM_DIR to a directory containing them.",
+                     OpenGaussian can download and install them for you.",
                 )
-                .child(&check_btn)
+                .child(&missing_buttons)
                 .build();
 
             self.running_title.add_css_class("title-2");
@@ -306,6 +318,10 @@ impl PosesPanel {
 
     fn window(&self) -> Option<crate::window::Window> {
         self.root().and_downcast()
+    }
+
+    pub fn refresh_tools_state(&self) {
+        self.refresh_idle_state();
     }
 
     fn refresh_idle_state(&self) {
