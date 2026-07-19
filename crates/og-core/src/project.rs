@@ -100,6 +100,9 @@ impl Project {
     pub fn checkpoints_dir(&self) -> PathBuf {
         self.dir.join("checkpoints")
     }
+    pub fn source_dir(&self) -> PathBuf {
+        self.dir.join("source")
+    }
     pub fn database_path(&self) -> PathBuf {
         self.dir.join("colmap.db")
     }
@@ -123,7 +126,7 @@ impl Project {
         ] {
             ignore_missing(std::fs::remove_file(dir.join(file)))?;
         }
-        for subdir in ["images", "sparse", "checkpoints"] {
+        for subdir in ["images", "sparse", "checkpoints", "source"] {
             ignore_missing(std::fs::remove_dir_all(dir.join(subdir)))?;
         }
         Ok(())
@@ -200,5 +203,17 @@ mod tests {
             Project::open(tmp.path()),
             Err(ProjectError::UnsupportedVersion(999))
         ));
+    }
+
+    #[test]
+    fn delete_artifacts_removes_downloaded_source_video() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Project::create(tmp.path(), "x").unwrap();
+        std::fs::create_dir_all(p.source_dir()).unwrap();
+        std::fs::write(p.source_dir().join("abc.mp4"), b"video").unwrap();
+
+        Project::delete_artifacts(tmp.path()).unwrap();
+
+        assert!(!p.source_dir().exists());
     }
 }
