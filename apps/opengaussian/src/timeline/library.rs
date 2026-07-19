@@ -33,6 +33,7 @@ pub fn present(timeline: &Timeline, anchor: &impl IsA<gtk::Widget>) {
     root.set_margin_bottom(6);
     root.set_margin_start(6);
     root.set_margin_end(6);
+    root.set_hexpand(true);
 
     let notice = gtk::Label::new(None);
     notice.add_css_class("caption");
@@ -83,9 +84,14 @@ pub fn present(timeline: &Timeline, anchor: &impl IsA<gtk::Widget>) {
         root.append(&list);
     }
 
+    // A ScrolledWindow has no natural size of its own, so without these the
+    // popover collapses to a few pixels.
     let scroller = gtk::ScrolledWindow::builder()
         .propagate_natural_height(true)
-        .max_content_height(420)
+        .propagate_natural_width(true)
+        .min_content_width(360)
+        .min_content_height(320)
+        .max_content_height(520)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&root)
         .build();
@@ -109,7 +115,7 @@ fn add_effect(timeline: &Timeline, effect: Effect) -> bool {
         ease: Ease::InOut,
         effect,
     });
-    timeline.set_effects(effects);
+    timeline.commit_effects(effects);
     timeline.select_clip(Some(id));
     true
 }

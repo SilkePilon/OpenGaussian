@@ -505,7 +505,7 @@ impl Timeline {
                 effect,
             });
         }
-        self.set_effects(effects);
+        self.commit_effects(effects);
         self.seek(duration * 0.5);
     }
 
@@ -726,6 +726,8 @@ impl Timeline {
         self.imp().effects.borrow().clone()
     }
 
+    /// Replaces the track without telling the project it changed — this is the
+    /// load path, and saving what was just loaded would be pointless.
     pub fn set_effects(&self, effects: EffectTrack) {
         let duration = self.imp().track.borrow().duration_s;
         {
@@ -733,6 +735,13 @@ impl Timeline {
             *slot = effects;
             slot.clamp_to_duration(duration);
         }
+        self.push_effects();
+        self.refresh();
+    }
+
+    /// Replaces the track as an edit: the viewport updates and the project saves.
+    pub fn commit_effects(&self, effects: EffectTrack) {
+        self.set_effects(effects);
         self.changed();
     }
 
@@ -873,6 +882,7 @@ impl Timeline {
                 }
             }
             drop(effects);
+            this.push_effects();
             this.refresh();
         };
 
