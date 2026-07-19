@@ -22,6 +22,9 @@ glam.workspace = true
 rand.workspace = true
 gtk4.workspace = true
 libadwaita.workspace = true
+# Video section picker: playbin plus the GTK paintable sink.
+gstreamer.workspace = true
+gst-plugin-gtk4.workspace = true
 tokio.workspace = true
 # CancellationToken for the Poses panel's SfM cancel button.
 tokio-util.workspace = true

@@ -11,6 +11,7 @@ mod stages;
 mod stat_tile;
 mod step_indicator;
 mod timeline;
+mod video_picker;
 mod video_source;
 mod viewer_window;
 mod viewport;
@@ -44,6 +45,9 @@ fn main() -> glib::ExitCode {
         )
         .init();
     let _ = runtime();
+
+    gstreamer::init().expect("gstreamer init");
+    gstgtk4::plugin_register_static().expect("gtk4paintablesink registration");
 
     use adw::prelude::*;
     app::App::new().run()
