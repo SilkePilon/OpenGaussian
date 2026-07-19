@@ -33,9 +33,10 @@ the timeline, the camera track, grading and the render job already exist.
   each frame. The pinned `brush_render` kernel is not forked.
 - Image-space effects ride in the existing `splat_blit.wgsl` pass beside the
   grading uniform.
-- Every effect is a no-op at progress 0, and the whole effect pass is skipped
-  when no clip is active — an untouched project renders exactly what it renders
-  today.
+- Every effect is a no-op at one end of its clip — progress 0 for the ones that
+  take the scene away, progress 1 for the ones that build it up (Scale Build,
+  Fade out) — and the whole effect pass is skipped when no clip is active, so an
+  untouched project renders exactly what it renders today.
 
 ## Module layout
 
@@ -101,8 +102,10 @@ Reveal (splat-space):
 - **Scale Build** — splats grow from dust to full size, with a per-splat random
   delay so the build reads as a swarm rather than a uniform zoom. Params:
   spread, delay.
-- **Crop Sweep** — an animated clip box travelling along an axis, with a
-  feathered leading edge. Params: axis, width, feather.
+- **Crop Sweep** — a cut plane travelling along an axis: everything past it is
+  gone, with a feathered edge. `width` is how far the cut over-travels at each
+  end, so the sweep starts and finishes off the scene. Params: axis, width,
+  feather.
 
 Distort (splat-space):
 
@@ -152,7 +155,8 @@ and amount, leak colour/angle/softness, grain, split offset, glitch — summed
 from the active clips and clamped. The shader therefore has no dynamic loop: it
 applies every effect unconditionally, each of them a no-op at zero.
 
-Order in `fs_main`, after the existing grading chain:
+Order in `fs_main`, after the existing grading chain and after the background is
+composited — a fade has to take the backdrop with it, not just the splats:
 
 ```
 1 rgb split      sample offset per channel     offset = 0

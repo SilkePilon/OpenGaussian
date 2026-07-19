@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - Do **not** change the `brush-*` pins in `Cargo.toml` (`rev = "3b80985709e2ec04fd6c8622a40e36473647a8e0"`) and do not `cargo update` the burn tree — burn is patched to the `SilkePilon/burn` fork.
-- Every effect is a no-op at `progress = 0`; a project with no clips must render byte-identical to today.
+- Every effect is a no-op at one end of its clip (`progress = 0` for the ones that take the scene away, `progress = 1` for Scale Build and a Fade out); a project with no clips must render byte-identical to today.
 - Splat count is constant through every effect — splats are made transparent, never removed.
 - Rust edition 2024; format with `cargo fmt`; no new workspace dependencies.
 - Effects apply while scrubbing and while parked, not only during playback.
@@ -1027,9 +1027,7 @@ fn fetch(px: vec2<i32>) -> vec4<f32> {
 2. Block glitch — `let row = floor(f32(px.y) / max(uniforms.glitch.z, 1.0));` and, when `hash2(vec2<f32>(row, floor(uniforms.glitch2.y * 12.0))) < uniforms.glitch2.x`, shifts `px.x` by `(hash2(...) - 0.5) * uniforms.glitch.w * f32(uniforms.img_width)`.
 3. RGB split — fetches red at `px + off`, blue at `px - off`, green at `px`, where `off = uniforms.glitch.x * vec2(cos(a), sin(a))` with `a = uniforms.glitch.y * 6.2831853`. Alpha comes from the green (centre) fetch. When `uniforms.glitch.x == 0.0` this is three fetches of the same texel and the result is unchanged.
 4. Runs the existing grading chain unchanged.
-5. Applies leak, vignette, grain and flash with the same formulas as `image::apply`, before the background composite.
-
-Keep the background composite last so a fade still fades the composited frame.
+5. Composites the background, then applies leak, vignette, grain and flash with the same formulas as `image::apply` — the effects work on the finished picture, so a fade takes the backdrop with it instead of leaving it grey.
 
 - [ ] **Step 2: Extend the uniform upload**
 
@@ -1280,7 +1278,7 @@ pub fn hash1(index: u32) -> f32;
 Maths, all distances normalised by `ctx.radius` so a scene of any size behaves the same:
 
 - **Dissolve** — `d` is the shape's normalised signed distance from the origin point: `Sphere` → `|p - o| / radius`; `Box` → `max(|p - o|) / radius` per component; `Plane` → `(p - o) · axis_y / radius`, remapped to `0..1`. The wavefront sits at `front = progress * (1 + softness + noise)`. Per-splat offset `hash1(index) * noise` delays the splat. Visible fraction is `smoothstep(front - softness - offset, front - offset, d)` for `Direction::In` (the middle vanishes first) and `1 - that` for `Direction::Out`. `Origin::Center` uses `ctx.center`, `Origin::Camera` uses `ctx.camera_pos`, `Origin::Custom(pt)` uses `pt`.
-- **CropSweep** — the visible slab is `width` wide (in normalised units) and its centre travels from `-1 - width` to `1 + width` across the clip; alpha is 1 inside the slab, falling off over `feather`. Splats outside are transparent.
+- **CropSweep** — a cut travels along `axis` from `-1 - width` to `1 + width` across the clip; a splat is visible while its normalised coordinate is ahead of the cut, fading out over `feather`. At progress 0 nothing is cut; at progress 1 nothing is left.
 - **ScaleBuild** — `t = ((progress - hash1(index) * delay) / (1 - delay).max(1e-3)).clamp(0, 1)`; `scale_delta = (t - 1) * 6.0 * spread` (log-space, so `t = 0` means "invisibly small" and `t = 1` is untouched). `reveal_alpha` returns 1.
 - **PointCloud** — `scale_delta = -progress * 6.0 * (1 - size)`; opacity is boosted separately in the tensor path by `1 + progress * opacity_boost` (clamped below 1.0 after the sigmoid).
 - **NoiseDisplace** — three hashes of `(index, channel)` shifted by `time_s * speed`, scaled by `amplitude * radius * progress`, with `frequency` scaling the position fed into the hash.

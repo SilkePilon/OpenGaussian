@@ -45,6 +45,12 @@ Once a model is trained, the 3D view also does the finishing work:
 - **Camera animation** — fly to a view, drop a keyframe, repeat. Keys are
   interpolated with a Catmull-Rom spline (adjustable smoothness, with
   ease in/out), and the move plays back live in the viewport.
+- **Effects** — drop effect clips on the three lanes under the camera keys and
+  drag them like clips in an editor: dissolves (sphere, box or plane), a scale
+  build from dust, a crop sweep, noise and wave distortion, explode, a point
+  cloud collapse, plus fade, vignette, light leak, grain, RGB split and block
+  glitch. Click a clip to tune it. Effects show while you scrub, not only on
+  playback, and are baked into the exported video.
 - **Colour grading** — exposure, contrast, saturation, white balance,
   shadow/midtone/highlight wheels, an ACES tone-map toggle and a background
   colour. The grade is applied by the same shader that draws the viewport,
