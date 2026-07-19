@@ -284,6 +284,8 @@ pub struct CameraState {
     pub track: CameraTrack,
     #[serde(default)]
     pub grade: crate::grade::Grade,
+    #[serde(default)]
+    pub effects: crate::effects::EffectTrack,
 }
 
 impl CameraState {
@@ -537,6 +539,31 @@ mod tests {
         state.grade.exposure_ev = 1.5;
         state.save(&path).expect("save");
         assert_eq!(CameraState::load(&path), state);
+    }
+
+    #[test]
+    fn a_camera_file_without_effects_still_loads() {
+        let json = r#"{"track":{"keys":[],"duration_s":6.0,"fps":30,"smoothness":1.0}}"#;
+        let state: CameraState =
+            serde_json::from_str(json).expect("files written before effects must still parse");
+        assert!(state.effects.is_empty());
+    }
+
+    #[test]
+    fn effects_survive_a_save_and_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("camera.json");
+        let mut state = CameraState::default();
+        state.effects.add(crate::effects::EffectClip {
+            id: 0,
+            lane: 1,
+            start_s: 1.0,
+            end_s: 2.5,
+            ease: crate::effects::Ease::InOut,
+            effect: crate::effects::Effect::default_for("Dissolve").expect("catalogue"),
+        });
+        state.save(&path).expect("save");
+        assert_eq!(CameraState::load(&path).effects, state.effects);
     }
 
     #[test]
