@@ -211,7 +211,10 @@ impl CoarseIndex {
     /// Nearest centroid to `v`, searching only the nearest `probes` groups.
     fn nearest(&self, v: &[f32], centroids: &[f32], stride: usize, probes: usize) -> u32 {
         let groups = self.groups();
-        let probes = probes.min(groups);
+        // `best_groups` below is a fixed SH_COARSE_PROBES-long array, so the
+        // clamp has to cover the array bound as well as the group count. The
+        // lower bound keeps `probes - 1` from wrapping.
+        let probes = probes.min(groups).clamp(1, SH_COARSE_PROBES);
 
         // Keep the `probes` closest groups. `probes` is tiny, so a linear
         // insertion beats a heap.
@@ -522,4 +525,138 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
 
     zip.finish()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic LCG. Tests must not depend on a real RNG's stream.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+
+        /// Uniform in [-1, 1).
+        fn unit(&mut self) -> f32 {
+            self.next_u32() as f32 / (1u32 << 31) as f32 * 2.0 - 1.0
+        }
+    }
+
+    /// `count` vectors drawn from `modes` random clusters, which is roughly
+    /// how real SH vectors sit: a handful of dominant appearances plus
+    /// per-splat variation. Uniform noise would make nearest-neighbour
+    /// meaningless at this dimensionality and the test would measure nothing.
+    fn clustered(
+        rng: &mut Rng,
+        anchors: &[f32],
+        modes: usize,
+        stride: usize,
+        count: usize,
+    ) -> Vec<f32> {
+        let mut out = Vec::with_capacity(count * stride);
+        for _ in 0..count {
+            let m = rng.next_u32() as usize % modes;
+            for d in 0..stride {
+                out.push(anchors[m * stride + d] + 0.25 * rng.unit());
+            }
+        }
+        out
+    }
+
+    /// Bounds the cost of the inverted-file approximation.
+    ///
+    /// This has to be a unit test rather than an end-to-end one through
+    /// `write_sog`. The writer uses `clusters = SH_MAX_CLUSTERS.min(count)`,
+    /// so for any scene under 65536 splats there is one centroid per splat,
+    /// every centroid is bit-identical to the point that seeded it, and the
+    /// point and its own centroid therefore always land in the same coarse
+    /// group — assignment is exact no matter how few groups are probed. An
+    /// export-level test only starts exercising the approximation above 65536
+    /// splats, where the brute-force reference costs 10^11 operations.
+    ///
+    /// So drive `CoarseIndex` directly, with more points than groups can hold
+    /// individually: 1024 centroids over SH_COARSE_GROUPS (256) groups is ~4
+    /// centroids per group, of which SH_COARSE_PROBES (4) groups are probed.
+    #[test]
+    fn ivf_nearest_matches_brute_force() {
+        // Degree-3 SH: 15 coefficients, 3 channels.
+        let stride = 15 * 3;
+        let modes = 64;
+        let k = 1024;
+        let queries = 512;
+
+        let mut rng = Rng(0x5eed);
+        let anchors: Vec<f32> = (0..modes * stride).map(|_| rng.unit()).collect();
+        let centroids = clustered(&mut rng, &anchors, modes, stride, k);
+        let probe_set = clustered(&mut rng, &anchors, modes, stride, queries);
+
+        let index = CoarseIndex::build(&centroids, stride, SH_COARSE_GROUPS);
+        assert_eq!(index.groups(), SH_COARSE_GROUPS, "index must be split");
+
+        let exact: Vec<f32> = probe_set
+            .chunks_exact(stride)
+            .map(|q| {
+                centroids
+                    .chunks_exact(stride)
+                    .map(|c| sq_distance(q, c))
+                    .fold(f32::INFINITY, f32::min)
+            })
+            .collect();
+
+        let agreements = |probes: usize| -> usize {
+            probe_set
+                .chunks_exact(stride)
+                .zip(&exact)
+                .filter(|(q, best)| {
+                    let c = index.nearest(q, &centroids, stride, probes) as usize;
+                    sq_distance(q, &centroids[c * stride..(c + 1) * stride]) <= **best + 1e-6
+                })
+                .count()
+        };
+
+        let shipped = agreements(SH_COARSE_PROBES);
+        let single = agreements(1);
+
+        // Measured on this fixture: 495/512 (96.7%) at the shipped 4 probes,
+        // 306/512 (59.8%) at 1 probe. The threshold sits at 90% — clear of
+        // what we measure, and far enough above the 1-probe number that a
+        // regression narrowing the search trips it. Both numbers are exactly
+        // reproducible: the fixture is a fixed-seed LCG and the index is
+        // deterministic.
+        assert!(
+            shipped * 100 >= queries * 90,
+            "IVF at {SH_COARSE_PROBES} probes agreed with brute force on only \
+             {shipped}/{queries} queries"
+        );
+        // Guards against the ratio going blind: if probing less did not hurt,
+        // the fixture has stopped exercising the approximation.
+        assert!(
+            single < shipped,
+            "1 probe agreed on {single}/{queries} and {SH_COARSE_PROBES} probes on \
+             {shipped}/{queries}; this fixture no longer exercises the index"
+        );
+    }
+
+    /// `nearest` writes into a fixed SH_COARSE_PROBES-long array, so an
+    /// over-large `probes` must clamp rather than index out of bounds.
+    #[test]
+    fn ivf_nearest_clamps_probe_count() {
+        let stride = 3;
+        let centroids: Vec<f32> = (0..300).map(|i| i as f32).collect();
+        let index = CoarseIndex::build(&centroids, stride, SH_COARSE_GROUPS);
+        let q = [7.0, 8.0, 9.0];
+        let want = index.nearest(&q, &centroids, stride, SH_COARSE_PROBES);
+        assert_eq!(index.nearest(&q, &centroids, stride, 4096), want);
+        assert_eq!(
+            index.nearest(&q, &centroids, stride, 0),
+            index.nearest(&q, &centroids, stride, 1)
+        );
+    }
 }

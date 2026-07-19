@@ -10,7 +10,10 @@ use og_io::export::SplatBuffers;
 use og_io::export::sog::write_sog;
 
 fn sample_splats(sh_degree: u8) -> SplatBuffers {
-    let n = 64;
+    sample_splats_n(sh_degree, 64)
+}
+
+fn sample_splats_n(sh_degree: u8, n: usize) -> SplatBuffers {
     let dim = match sh_degree {
         0 => 0,
         1 => 3,
@@ -62,6 +65,41 @@ fn decode_webp(bytes: &[u8]) -> image::RgbaImage {
         .to_rgba8()
 }
 
+/// Decode the position texture back to world-space means, in texel order.
+///
+/// Texel order is the writer's Morton order, not the source order, so this is
+/// also how a test recovers which source splat landed in which texel.
+fn decode_means(archive: &[u8], count: usize) -> Vec<[f32; 3]> {
+    let m = meta(archive);
+    let lower = decode_webp(&read_entry(archive, "means_l.webp"));
+    let upper = decode_webp(&read_entry(archive, "means_u.webp"));
+    let bound = |key: &str| -> Vec<f32> {
+        m["means"][key]
+            .as_array()
+            .expect("bound")
+            .iter()
+            .map(|v| v.as_f64().expect("float") as f32)
+            .collect()
+    };
+    let (mins, maxs) = (bound("mins"), bound("maxs"));
+    let unlog = |n: f32| n.signum() * (n.abs().exp() - 1.0);
+
+    let w = lower.width() as usize;
+    (0..count)
+        .map(|i| {
+            let (x, y) = ((i % w) as u32, (i / w) as u32);
+            let lo = lower.get_pixel(x, y);
+            let hi = upper.get_pixel(x, y);
+            let mut p = [0.0f32; 3];
+            for (c, out) in p.iter_mut().enumerate() {
+                let q = ((hi[c] as u32) << 8 | lo[c] as u32) as f32 / 65535.0;
+                *out = unlog(mins[c] + (maxs[c] - mins[c]) * q);
+            }
+            p
+        })
+        .collect()
+}
+
 #[test]
 fn meta_json_has_spec_shape() {
     let archive = write_to_vec(&sample_splats(0));
@@ -102,37 +140,7 @@ fn archive_contains_expected_entries() {
 fn positions_round_trip_within_tolerance() {
     let splats = sample_splats(0);
     let archive = write_to_vec(&splats);
-    let m = meta(&archive);
-    let lower = decode_webp(&read_entry(&archive, "means_l.webp"));
-    let upper = decode_webp(&read_entry(&archive, "means_u.webp"));
-
-    let mins: Vec<f32> = m["means"]["mins"]
-        .as_array()
-        .expect("mins")
-        .iter()
-        .map(|v| v.as_f64().expect("float") as f32)
-        .collect();
-    let maxs: Vec<f32> = m["means"]["maxs"]
-        .as_array()
-        .expect("maxs")
-        .iter()
-        .map(|v| v.as_f64().expect("float") as f32)
-        .collect();
-
-    let unlog = |n: f32| n.signum() * (n.abs().exp() - 1.0);
-    let mut decoded = Vec::new();
-    for i in 0..splats.means.len() {
-        let (w, _) = (lower.width() as usize, lower.height());
-        let (x, y) = ((i % w) as u32, (i / w) as u32);
-        let lo = lower.get_pixel(x, y);
-        let hi = upper.get_pixel(x, y);
-        let mut p = [0.0f32; 3];
-        for c in 0..3 {
-            let q = ((hi[c] as u32) << 8 | lo[c] as u32) as f32 / 65535.0;
-            p[c] = unlog(mins[c] + (maxs[c] - mins[c]) * q);
-        }
-        decoded.push(p);
-    }
+    let decoded = decode_means(&archive, splats.means.len());
 
     // Splats are Morton-reordered, so match each source point to its nearest
     // decoded point rather than assuming index order.
@@ -203,7 +211,7 @@ fn emits_sh_palette_for_higher_degrees() {
         assert_eq!(shn["codebook"].as_array().expect("cb").len(), 256);
 
         let clusters = shn["count"].as_u64().expect("count") as u32;
-        assert!(clusters >= 1 && clusters <= 65_536);
+        assert!((1..=65_536).contains(&clusters));
 
         let centroids = decode_webp(&read_entry(&archive, "shN_centroids.webp"));
         assert_eq!(
@@ -220,16 +228,28 @@ fn emits_sh_palette_for_higher_degrees() {
     }
 }
 
-/// The IVF index makes assignment approximate. At a cluster count small
-/// enough for brute force to be cheap, the two should agree on nearly every
-/// point — this is the guard against a tuning change quietly degrading the
-/// palette.
+/// End-to-end check that the labels the writer emits are the nearest
+/// centroids to the splats they belong to.
+///
+/// This deliberately asserts *exact* agreement, because at every splat count
+/// a test can afford the assignment is exact by construction: the writer uses
+/// `clusters = SH_MAX_CLUSTERS.min(count)`, so each centroid is seeded from —
+/// and stays bit-identical to — one splat, and a point always shares a coarse
+/// group with its own centroid. The inverted-file index only starts
+/// approximating above 65536 splats, where a brute-force reference is out of
+/// reach; that regime is covered by `ivf_nearest_matches_brute_force` in
+/// `src/export/sog.rs`, which drives `CoarseIndex` directly.
+///
+/// 512 splats keeps the coarse index fully split (512 clusters over 256
+/// groups) so this still walks the multi-member-group code path.
 #[test]
-fn ivf_assignment_matches_brute_force() {
-    let splats = sample_splats(3);
+fn emitted_labels_are_nearest_centroids() {
+    let splats = sample_splats_n(3, 512);
     let archive = write_to_vec(&splats);
     let m = meta(&archive);
     let coeffs = 15usize;
+    let stride = coeffs * 3;
+    let total = splats.means.len();
 
     let codebook: Vec<f32> = m["shN"]["codebook"]
         .as_array()
@@ -240,10 +260,14 @@ fn ivf_assignment_matches_brute_force() {
     let centroids_img = decode_webp(&read_entry(&archive, "shN_centroids.webp"));
     let labels_img = decode_webp(&read_entry(&archive, "shN_labels.webp"));
     let cluster_count = m["shN"]["count"].as_u64().expect("count") as usize;
+    assert!(
+        cluster_count > 256,
+        "need more clusters than coarse groups to walk the grouped path, got {cluster_count}"
+    );
 
     let centroid_vec = |cluster: usize| -> Vec<f32> {
         let (cx, cy) = ((cluster % 64) as u32, (cluster / 64) as u32);
-        let mut v = vec![0.0f32; coeffs * 3];
+        let mut v = vec![0.0f32; stride];
         for k in 0..coeffs {
             let p = centroids_img.get_pixel(cx * coeffs as u32 + k as u32, cy);
             for c in 0..3 {
@@ -254,17 +278,37 @@ fn ivf_assignment_matches_brute_force() {
     };
     let all: Vec<Vec<f32>> = (0..cluster_count).map(centroid_vec).collect();
 
+    // Splats are Morton-reordered, so recover texel -> source index by
+    // matching decoded positions against the (distinct, well-separated)
+    // source means. Anything else compares a texel's label against the wrong
+    // point's SH vector.
+    let decoded = decode_means(&archive, total);
+    let mut source_of = vec![usize::MAX; total];
+    let mut used = vec![false; total];
+    for (texel, got) in decoded.iter().enumerate() {
+        let (best, _) = splats
+            .means
+            .iter()
+            .enumerate()
+            .map(|(s, want)| {
+                let d: f32 = (0..3).map(|c| (got[c] - want[c]).powi(2)).sum();
+                (s, d)
+            })
+            .fold((usize::MAX, f32::INFINITY), |acc, cur| {
+                if cur.1 < acc.1 { cur } else { acc }
+            });
+        assert!(!used[best], "position matching is not a bijection");
+        used[best] = true;
+        source_of[texel] = best;
+    }
+
     let lw = labels_img.width() as usize;
     let mut agreements = 0usize;
-    let total = splats.means.len();
-    for i in 0..total {
-        let px = labels_img.get_pixel((i % lw) as u32, (i / lw) as u32);
+    for (texel, &s) in source_of.iter().enumerate() {
+        let px = labels_img.get_pixel((texel % lw) as u32, (texel / lw) as u32);
         let chosen = (px[0] as u32 | ((px[1] as u32) << 8)) as usize;
 
-        // Splats are Morton-reordered, so compare distances rather than
-        // assuming source index i maps to texel i: the chosen centroid must
-        // be the nearest, or near-nearest, to *some* source vector.
-        let src = &splats.sh[i * coeffs * 3..(i + 1) * coeffs * 3];
+        let src = &splats.sh[s * stride..(s + 1) * stride];
         let dist =
             |v: &Vec<f32>| -> f32 { src.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum() };
         let chosen_dist = dist(&all[chosen]);
@@ -273,10 +317,11 @@ fn ivf_assignment_matches_brute_force() {
             agreements += 1;
         }
     }
-    // Quantization through the codebook blurs exact ties, so allow a margin.
-    assert!(
-        agreements * 10 >= total * 7,
-        "IVF agreed with brute force on only {agreements}/{total} points"
+    assert_eq!(
+        agreements,
+        total,
+        "writer emitted a non-nearest label for {} of {total} splats",
+        total - agreements
     );
 }
 
