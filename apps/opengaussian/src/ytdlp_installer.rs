@@ -119,20 +119,19 @@ fn present(win: &crate::window::Window, on_ready: Option<ReadyFn>) {
                     };
                     let ready_fn = ready.borrow_mut().take();
                     dialog.close();
-                    if let Some(f) = ready_fn {
-                        match result {
-                            Ok(bin) => {
-                                win.show_toast("yt-dlp installed");
-                                f(Some(bin));
-                            }
-                            Err(youtube::YoutubeError::Cancelled) => {
-                                f(None);
-                            }
-                            Err(e) => {
-                                win.show_toast(&format!("yt-dlp install failed: {e}"));
-                                f(None);
-                            }
+                    let installed = match result {
+                        Ok(bin) => {
+                            win.show_toast("yt-dlp installed");
+                            Some(bin)
                         }
+                        Err(youtube::YoutubeError::Cancelled) => None,
+                        Err(e) => {
+                            win.show_toast(&format!("yt-dlp install failed: {e}"));
+                            None
+                        }
+                    };
+                    if let Some(f) = ready_fn {
+                        f(installed);
                     }
                 }
             });
