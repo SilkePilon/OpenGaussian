@@ -21,8 +21,9 @@ The whole pipeline runs locally, driven from a four-stage workflow:
    downloads need `yt-dlp`; if it isn't installed, the app offers to install
    a managed copy for the current user (and to update it later, since a stale
    `yt-dlp` is the usual cause of download failures). Downloaded videos are
-   kept in the project's `source/` folder, so re-picking sections costs no
-   second download.
+   kept in the project's `source/` folder and reused: pasting a URL whose
+   video is already there reopens the picker without downloading it again,
+   so re-picking sections costs no second download.
 2. **Poses** — camera poses are recovered with a bundled [COLMAP] build:
    feature extraction, matching, then the global mapper (the former GLOMAP
    pipeline, merged into COLMAP 4.0 when the standalone tool was retired),
