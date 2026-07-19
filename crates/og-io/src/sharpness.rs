@@ -1,3 +1,94 @@
+use rayon::prelude::*;
+
+const MIN_ROWS_PER_BAND: usize = 32;
+
+#[derive(Clone, Copy, Default)]
+struct Moments {
+    count: f64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Moments {
+    fn push(&mut self, value: f64) {
+        self.count += 1.0;
+        let delta = value - self.mean;
+        self.mean += delta / self.count;
+        self.m2 += delta * (value - self.mean);
+    }
+
+    fn merge(self, other: Self) -> Self {
+        if self.count == 0.0 {
+            return other;
+        }
+        if other.count == 0.0 {
+            return self;
+        }
+        let count = self.count + other.count;
+        let delta = other.mean - self.mean;
+        Self {
+            count,
+            mean: self.mean + delta * other.count / count,
+            m2: self.m2 + other.m2 + delta * delta * self.count * other.count / count,
+        }
+    }
+
+    fn variance(self) -> f64 {
+        if self.count < 1.0 {
+            0.0
+        } else {
+            self.m2 / self.count
+        }
+    }
+}
+
+fn band_moments(gray: &[u8], w: usize, rows: std::ops::Range<usize>) -> Moments {
+    let mut moments = Moments::default();
+    for y in rows {
+        for x in 1..w - 1 {
+            let center = f64::from(gray[y * w + x]);
+            let lap = f64::from(gray[(y - 1) * w + x])
+                + f64::from(gray[(y + 1) * w + x])
+                + f64::from(gray[y * w + x - 1])
+                + f64::from(gray[y * w + x + 1])
+                - 4.0 * center;
+            moments.push(lap);
+        }
+    }
+    moments
+}
+
+pub fn variance_of_laplacian_par(gray: &[u8], w: u32, h: u32) -> f64 {
+    let (w, h) = (w as usize, h as usize);
+    assert_eq!(
+        gray.len(),
+        w * h,
+        "gray buffer length must be exactly w * h"
+    );
+    if w < 3 || h < 3 {
+        return 0.0;
+    }
+
+    let interior = h - 2;
+    let threads = rayon::current_num_threads().max(1);
+    let bands = (interior / MIN_ROWS_PER_BAND).clamp(1, threads);
+    let rows_per_band = interior.div_ceil(bands);
+
+    (0..bands)
+        .into_par_iter()
+        .map(|band| {
+            let start = 1 + band * rows_per_band;
+            let end = (start + rows_per_band).min(h - 1);
+            if start >= end {
+                Moments::default()
+            } else {
+                band_moments(gray, w, start..end)
+            }
+        })
+        .reduce(Moments::default, Moments::merge)
+        .variance()
+}
+
 pub fn variance_of_laplacian(gray: &[u8], w: u32, h: u32) -> f64 {
     let (w, h) = (w as usize, h as usize);
     assert_eq!(
@@ -114,5 +205,30 @@ mod tests {
     #[test]
     fn tiny_image_scores_zero() {
         assert_eq!(variance_of_laplacian(&[1, 2, 3, 4], 2, 2), 0.0);
+        assert_eq!(super::variance_of_laplacian_par(&[1, 2, 3, 4], 2, 2), 0.0);
+    }
+
+    #[test]
+    fn the_parallel_scorer_matches_the_serial_one() {
+        for (w, h) in [(32usize, 32usize), (129, 71), (640, 360), (7, 401)] {
+            let img = noisy(60, w * h);
+            let serial = variance_of_laplacian(&img, w as u32, h as u32);
+            let parallel = super::variance_of_laplacian_par(&img, w as u32, h as u32);
+            assert!(
+                (serial - parallel).abs() <= serial.abs() * 1e-9 + 1e-9,
+                "{w}x{h}: serial {serial} vs parallel {parallel}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_parallel_scorer_ranks_sharp_above_blurred() {
+        let (w, h) = (128usize, 96usize);
+        let sharp = checkerboard(w, h, 4);
+        let blurred = box_blur(&sharp, w, h);
+        assert!(
+            super::variance_of_laplacian_par(&sharp, w as u32, h as u32)
+                > super::variance_of_laplacian_par(&blurred, w as u32, h as u32)
+        );
     }
 }

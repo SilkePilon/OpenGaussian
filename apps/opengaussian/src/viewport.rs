@@ -7,6 +7,8 @@ use adw::subclass::prelude::*;
 use brush_render::camera::Camera;
 use glib::clone;
 use og_train::{SplatView, Splats};
+use og_viewer::effects::Active;
+use og_viewer::effects::splat::SplatContext;
 use og_viewer::selection::ScreenShape;
 use og_viewer::{CameraRig, FrustumLines, Grade, PointVertex, RgbaFrame, SceneInput, Viewer};
 
@@ -33,6 +35,8 @@ struct RenderRequest {
     lines: Arc<Vec<PointVertex>>,
     show_overlay: bool,
     grade: Grade,
+    effects: Arc<Vec<Active>>,
+    bounds: (glam::Vec3, f32),
     reply: Option<tokio::sync::oneshot::Sender<Result<RgbaFrame, String>>>,
 }
 
@@ -77,6 +81,8 @@ mod imp {
         pub edited_splats: RefCell<Option<Box<Splats>>>,
         pub shape_captured: RefCell<Option<ShapeCapturedCb>>,
         pub grade: Cell<Grade>,
+        pub effects: RefCell<Arc<Vec<Active>>>,
+        pub scene_bounds: Cell<Option<(glam::Vec3, f32)>>,
         pub offscreen_busy: Cell<bool>,
         pub camera_moved: RefCell<Option<Box<dyn Fn()>>>,
     }
@@ -220,6 +226,12 @@ mod imp {
                                 lines: &req.lines,
                                 show_overlay: req.show_overlay,
                                 grade: req.grade,
+                                effects: &req.effects,
+                                splat_context: SplatContext {
+                                    center: req.bounds.0.to_array(),
+                                    radius: req.bounds.1,
+                                    camera_pos: camera.position.to_array(),
+                                },
                             };
                             let result = viewer
                                 .render_scene(scene, &camera, req.width, req.height)
@@ -370,6 +382,8 @@ mod imp {
                 lines,
                 show_overlay,
                 grade: self.grade.get(),
+                effects: self.effects.borrow().clone(),
+                bounds: self.bounds(),
                 reply: None,
             };
             if tx.send(request).is_ok() {
@@ -377,6 +391,15 @@ mod imp {
                 self.needs_render.set(false);
                 self.last_request.set(Some(now));
             }
+        }
+
+        /// Where the scene sits, so effects can size themselves to it. Falls
+        /// back to the camera rig, which always frames whatever is loaded.
+        pub(super) fn bounds(&self) -> (glam::Vec3, f32) {
+            self.scene_bounds.get().unwrap_or_else(|| {
+                let rig = self.rig.get();
+                (rig.target, rig.distance.max(0.1))
+            })
         }
 
         pub(super) fn request_sender(&self) -> Option<mpsc::UnboundedSender<RenderRequest>> {
@@ -705,7 +728,19 @@ impl Viewport {
             rig.distance = extent.max(0.1);
         }
         imp.rig.set(rig);
+        if center.is_finite() && extent.is_finite() {
+            imp.scene_bounds.set(Some((center, extent.max(1e-3))));
+        }
         imp.needs_render.set(true);
+    }
+
+    /// The effects running right now, pushed by the timeline as the playhead moves.
+    pub fn set_effects(&self, effects: Vec<Active>) {
+        let imp = self.imp();
+        if imp.effects.borrow().as_slice() != effects.as_slice() {
+            *imp.effects.borrow_mut() = Arc::new(effects);
+            imp.needs_render.set(true);
+        }
     }
 
     pub fn set_show_points(&self, show: bool) {
@@ -805,6 +840,7 @@ impl Viewport {
     pub async fn render_frame(
         &self,
         rig: CameraRig,
+        effects: Vec<Active>,
         width: u32,
         height: u32,
     ) -> Result<RgbaFrame, String> {
@@ -820,6 +856,8 @@ impl Viewport {
             lines: Arc::new(Vec::new()),
             show_overlay: false,
             grade: imp.grade.get(),
+            effects: Arc::new(effects),
+            bounds: imp.bounds(),
             reply: Some(reply),
         };
         let Some(tx) = imp.request_sender() else {

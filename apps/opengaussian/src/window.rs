@@ -480,6 +480,7 @@ impl Window {
         self.viewport().set_grade(state.grade);
         if let Some(timeline) = self.imp().timeline.borrow().as_ref() {
             timeline.set_track(state.track.clone());
+            timeline.set_effects(state.effects.clone());
         }
         *self.imp().camera_state.borrow_mut() = state;
     }
@@ -491,6 +492,7 @@ impl Window {
             state.grade = self.viewport().grade();
             if let Some(timeline) = imp.timeline.borrow().as_ref() {
                 state.track = timeline.track();
+                state.effects = timeline.effects();
             }
         }
         let Some(project) = self.project() else {

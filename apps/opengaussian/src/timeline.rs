@@ -5,9 +5,13 @@ use libadwaita as adw;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use glib::clone;
+use og_viewer::effects::{Active, EffectClip, EffectTrack, LANES};
 use og_viewer::{CameraRig, CameraTrack};
 
 use std::cell::{Cell, RefCell};
+
+pub mod fx;
+pub mod library;
 
 const TRACK_HEIGHT: i32 = 48;
 const KEY_RADIUS: f64 = 6.0;
@@ -49,6 +53,7 @@ pub fn tick_step(duration_s: f32) -> f32 {
 type RigFn = Box<dyn Fn() -> Option<CameraRig>>;
 type CameraFn = Box<dyn Fn(CameraRig)>;
 type VoidFn = Box<dyn Fn()>;
+type EffectsFn = Box<dyn Fn(Vec<Active>)>;
 
 mod imp {
     use super::*;
@@ -62,7 +67,12 @@ mod imp {
         pub dragging: Cell<Option<usize>>,
         pub tick: RefCell<Option<glib::SourceId>>,
 
+        pub effects: RefCell<EffectTrack>,
+        pub selected_clip: Cell<Option<u32>>,
+        pub clip_drag: Cell<Option<(super::fx::Hit, f32, f32)>>,
+
         pub area: RefCell<Option<gtk::DrawingArea>>,
+        pub fx_area: RefCell<Option<gtk::DrawingArea>>,
         pub play_button: RefCell<Option<gtk::Button>>,
         pub time_label: RefCell<Option<gtk::Label>>,
         pub summary_label: RefCell<Option<gtk::Label>>,
@@ -74,6 +84,7 @@ mod imp {
         pub on_changed: RefCell<Option<VoidFn>>,
         pub on_render: RefCell<Option<VoidFn>>,
         pub on_geometry: RefCell<Option<VoidFn>>,
+        pub on_effects: RefCell<Option<EffectsFn>>,
     }
 
     #[glib::object_subclass]
@@ -168,6 +179,18 @@ impl Timeline {
         transport.append(&remove);
         *imp.remove_button.borrow_mut() = Some(remove);
 
+        transport.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+
+        let add_fx = gtk::Button::with_label("Add Effect…");
+        add_fx.add_css_class("flat");
+        add_fx.set_tooltip_text(Some("Drop an effect at the playhead"));
+        add_fx.connect_clicked(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |button| library::present(&this, button)
+        ));
+        transport.append(&add_fx);
+
         let summary = gtk::Label::new(None);
         summary.add_css_class("dim-label");
         summary.add_css_class("caption");
@@ -197,6 +220,18 @@ impl Timeline {
         root.append(&area);
         *imp.area.borrow_mut() = Some(area);
 
+        let fx_area = gtk::DrawingArea::new();
+        fx_area.set_content_height(fx::LANE_HEIGHT * i32::from(LANES));
+        fx_area.set_hexpand(true);
+        fx_area.set_draw_func(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, cr, w, h| this.draw_lanes(cr, w as f64, h as f64)
+        ));
+        self.install_lane_input(&fx_area);
+        root.append(&fx_area);
+        *imp.fx_area.borrow_mut() = Some(fx_area);
+
         let settings = gtk::Box::new(gtk::Orientation::Horizontal, 12);
 
         let fps = gtk::SpinButton::with_range(1.0, 120.0, 1.0);
@@ -220,7 +255,9 @@ impl Timeline {
             #[weak(rename_to = this)]
             self,
             move |spin| {
-                this.imp().track.borrow_mut().duration_s = spin.value() as f32;
+                let duration = spin.value() as f32;
+                this.imp().track.borrow_mut().duration_s = duration;
+                this.imp().effects.borrow_mut().clamp_to_duration(duration);
                 this.clamp_playhead();
                 this.changed();
             }
@@ -292,7 +329,9 @@ impl Timeline {
     }
 
     pub fn set_track(&self, track: CameraTrack) {
+        let duration = track.duration_s;
         *self.imp().track.borrow_mut() = track;
+        self.imp().effects.borrow_mut().clamp_to_duration(duration);
         self.clamp_playhead();
         self.refresh();
         self.geometry_changed();
@@ -379,6 +418,7 @@ impl Timeline {
         if let (Some(rig), Some(cb)) = (sampled, imp.on_camera.borrow().as_ref()) {
             cb(rig);
         }
+        self.push_effects();
         self.refresh();
     }
 
@@ -445,6 +485,7 @@ impl Timeline {
     }
 
     fn changed(&self) {
+        self.push_effects();
         self.refresh();
         self.geometry_changed();
         if let Some(cb) = self.imp().on_changed.borrow().as_ref() {
@@ -492,6 +533,9 @@ impl Timeline {
             );
         }
         if let Some(area) = imp.area.borrow().as_ref() {
+            area.queue_draw();
+        }
+        if let Some(area) = imp.fx_area.borrow().as_ref() {
             area.queue_draw();
         }
     }
@@ -651,9 +695,314 @@ impl Timeline {
         let _ = cr.stroke();
     }
 
+    // --- effects -------------------------------------------------------
+
+    pub fn effects(&self) -> EffectTrack {
+        self.imp().effects.borrow().clone()
+    }
+
+    pub fn set_effects(&self, effects: EffectTrack) {
+        let duration = self.imp().track.borrow().duration_s;
+        {
+            let mut slot = self.imp().effects.borrow_mut();
+            *slot = effects;
+            slot.clamp_to_duration(duration);
+        }
+        self.changed();
+    }
+
+    pub fn selected_clip(&self) -> Option<u32> {
+        self.imp().selected_clip.get()
+    }
+
+    pub fn select_clip(&self, id: Option<u32>) {
+        self.imp().selected_clip.set(id);
+        self.refresh();
+    }
+
+    /// Edits one clip in place and pushes the result straight to the viewport,
+    /// so a slider drag shows up while it is being dragged.
+    pub fn update_clip(&self, id: u32, edit: impl FnOnce(&mut EffectClip)) {
+        {
+            let mut effects = self.imp().effects.borrow_mut();
+            let Some(clip) = effects.get_mut(id) else {
+                return;
+            };
+            edit(clip);
+        }
+        self.changed();
+    }
+
+    pub fn remove_clip(&self, id: u32) {
+        let removed = self.imp().effects.borrow_mut().remove(id);
+        if removed {
+            if self.selected_clip() == Some(id) {
+                self.imp().selected_clip.set(None);
+            }
+            self.changed();
+        }
+    }
+
+    /// What is running at the playhead right now.
+    pub fn active_effects(&self) -> Vec<Active> {
+        self.imp().effects.borrow().active_at(self.playhead())
+    }
+
+    pub fn connect_effects_changed(&self, f: impl Fn(Vec<Active>) + 'static) {
+        *self.imp().on_effects.borrow_mut() = Some(Box::new(f));
+        self.push_effects();
+    }
+
+    fn push_effects(&self) {
+        if let Some(cb) = self.imp().on_effects.borrow().as_ref() {
+            cb(self.active_effects());
+        }
+    }
+
+    /// Times a dragged clip edge should stick to: the camera keys, the other
+    /// clip edges, the playhead and both ends of the timeline.
+    fn snap_anchors(&self, except: u32) -> Vec<f32> {
+        let imp = self.imp();
+        let track = imp.track.borrow();
+        let mut anchors: Vec<f32> = track.keys().iter().map(|k| k.time_s).collect();
+        anchors.push(0.0);
+        anchors.push(track.duration_s);
+        anchors.push(self.playhead());
+        for clip in imp.effects.borrow().clips() {
+            if clip.id != except {
+                anchors.push(clip.start_s);
+                anchors.push(clip.end_s);
+            }
+        }
+        anchors
+    }
+
+    fn install_lane_input(&self, area: &gtk::DrawingArea) {
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(gdk::BUTTON_PRIMARY);
+
+        drag.connect_drag_begin(clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[weak]
+            area,
+            move |gesture, x, y| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                this.stop();
+                let width = f64::from(area.width());
+                let duration = this.imp().track.borrow().duration_s;
+                let lane = fx::lane_at_y(y);
+                let effects = this.imp().effects.borrow().clone();
+                match fx::hit_test(&effects, lane, x, width, duration) {
+                    Some(hit) => {
+                        let clip = effects.get(hit.id()).copied();
+                        let grab = clip
+                            .map(|c| time_at_x(x, width, duration) - c.start_s)
+                            .unwrap_or(0.0);
+                        // The edge that is not being dragged stays put, so a
+                        // resize can never drag the whole clip along with it.
+                        let anchor = match (hit, clip) {
+                            (fx::Hit::Start(_), Some(c)) => c.end_s,
+                            (fx::Hit::End(_), Some(c)) => c.start_s,
+                            _ => 0.0,
+                        };
+                        this.imp().clip_drag.set(Some((hit, grab, anchor)));
+                        this.imp().selected_clip.set(Some(hit.id()));
+                        this.refresh();
+                    }
+                    None => {
+                        this.imp().clip_drag.set(None);
+                        this.imp().selected_clip.set(None);
+                        this.seek(time_at_x(x, width, duration));
+                    }
+                }
+            }
+        ));
+
+        let update = |this: &Timeline,
+                      area: &gtk::DrawingArea,
+                      gesture: &gtk::GestureDrag,
+                      ox: f64,
+                      oy: f64| {
+            let Some((hit, grab, anchor)) = this.imp().clip_drag.get() else {
+                return;
+            };
+            let (sx, sy) = gesture.start_point().unwrap_or((0.0, 0.0));
+            let width = f64::from(area.width());
+            let duration = this.imp().track.borrow().duration_s;
+            let time = time_at_x(sx + ox, width, duration);
+            let anchors = this.snap_anchors(hit.id());
+            let mut effects = this.imp().effects.borrow_mut();
+            match hit {
+                fx::Hit::Body(id) => {
+                    let start = fx::snap_time(time - grab, &anchors, width, duration);
+                    effects.move_clip(id, start, fx::lane_at_y(sy + oy), duration);
+                }
+                fx::Hit::Start(id) => {
+                    let start = fx::snap_time(time, &anchors, width, duration);
+                    effects.resize_clip(id, start, anchor, duration);
+                }
+                fx::Hit::End(id) => {
+                    let end = fx::snap_time(time, &anchors, width, duration);
+                    effects.resize_clip(id, anchor, end, duration);
+                }
+            }
+            drop(effects);
+            this.refresh();
+        };
+
+        drag.connect_drag_update(clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[weak]
+            area,
+            move |gesture, ox, oy| update(&this, &area, gesture, ox, oy)
+        ));
+        drag.connect_drag_end(clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[weak]
+            area,
+            move |gesture, ox, oy| {
+                update(&this, &area, gesture, ox, oy);
+                let dragged = this.imp().clip_drag.take();
+                if dragged.is_some() {
+                    this.changed();
+                }
+                // A click that did not move the clip opens its inspector.
+                if let Some((hit, _, _)) = dragged
+                    && ox.abs() < 3.0
+                    && oy.abs() < 3.0
+                {
+                    this.present_inspector(&area, hit.id());
+                }
+            }
+        ));
+        area.add_controller(drag);
+
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                if matches!(key, gdk::Key::Delete | gdk::Key::BackSpace)
+                    && let Some(id) = this.selected_clip()
+                {
+                    this.remove_clip(id);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            }
+        ));
+        area.add_controller(keys);
+    }
+
+    fn present_inspector(&self, area: &gtk::DrawingArea, id: u32) {
+        let width = f64::from(area.width());
+        let duration = self.imp().track.borrow().duration_s;
+        let Some(clip) = self.imp().effects.borrow().get(id).copied() else {
+            return;
+        };
+        let x0 = x_at_time(clip.start_s, width, duration);
+        let x1 = x_at_time(clip.end_s, width, duration);
+        let top = f64::from(clip.lane) * f64::from(fx::LANE_HEIGHT);
+        let rect = gdk::Rectangle::new(
+            x0 as i32,
+            top as i32,
+            (x1 - x0).max(1.0) as i32,
+            fx::LANE_HEIGHT,
+        );
+        crate::effect_inspector::present(self, id, area, rect);
+    }
+
+    fn draw_lanes(&self, cr: &gtk::cairo::Context, width: f64, height: f64) {
+        let imp = self.imp();
+        let duration = imp.track.borrow().duration_s;
+        let effects = imp.effects.borrow().clone();
+        let fg = self.color();
+        let selected = imp.selected_clip.get();
+
+        cr.set_line_width(1.0);
+        for lane in 0..LANES {
+            let y = f64::from(lane) * f64::from(fx::LANE_HEIGHT) + f64::from(fx::LANE_HEIGHT) / 2.0;
+            cr.set_source_rgba(
+                f64::from(fg.red()),
+                f64::from(fg.green()),
+                f64::from(fg.blue()),
+                0.10,
+            );
+            cr.move_to(TRACK_MARGIN, y);
+            cr.line_to(width - TRACK_MARGIN, y);
+            let _ = cr.stroke();
+        }
+
+        for clip in effects.clips() {
+            let x0 = x_at_time(clip.start_s, width, duration);
+            let x1 = x_at_time(clip.end_s, width, duration).max(x0 + 2.0);
+            let top = f64::from(clip.lane) * f64::from(fx::LANE_HEIGHT) + 3.0;
+            let h = f64::from(fx::LANE_HEIGHT) - 6.0;
+            let color = clip.effect.family().color();
+
+            rounded_rect(cr, x0, top, x1 - x0, h, 4.0);
+            cr.set_source_rgba(
+                f64::from(color[0]),
+                f64::from(color[1]),
+                f64::from(color[2]),
+                0.35,
+            );
+            let _ = cr.fill_preserve();
+            let chosen = selected == Some(clip.id);
+            cr.set_source_rgba(
+                f64::from(color[0]),
+                f64::from(color[1]),
+                f64::from(color[2]),
+                if chosen { 1.0 } else { 0.7 },
+            );
+            cr.set_line_width(if chosen { 2.0 } else { 1.0 });
+            let _ = cr.stroke();
+
+            if x1 - x0 > 40.0 {
+                cr.set_source_rgba(
+                    f64::from(fg.red()),
+                    f64::from(fg.green()),
+                    f64::from(fg.blue()),
+                    0.9,
+                );
+                cr.set_font_size(11.0);
+                cr.move_to(x0 + 6.0, top + h - 5.0);
+                let _ = cr.show_text(clip.effect.name());
+            }
+        }
+
+        let x = x_at_time(self.playhead(), width, duration);
+        cr.set_source_rgba(
+            f64::from(fg.red()),
+            f64::from(fg.green()),
+            f64::from(fg.blue()),
+            0.6,
+        );
+        cr.set_line_width(1.5);
+        cr.move_to(x, 0.0);
+        cr.line_to(x, height);
+        let _ = cr.stroke();
+    }
+
     fn accent_color(&self) -> gtk::gdk::RGBA {
         adw::StyleManager::default().accent_color_rgba()
     }
+}
+
+fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w / 2.0).min(h / 2.0);
+    let pi = std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -pi / 2.0, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, pi / 2.0);
+    cr.arc(x + r, y + h - r, r, pi / 2.0, pi);
+    cr.arc(x + r, y + r, r, pi, 1.5 * pi);
+    cr.close_path();
 }
 
 fn summary_text(track: &CameraTrack) -> String {

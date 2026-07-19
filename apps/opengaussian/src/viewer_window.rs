@@ -225,6 +225,13 @@ fn refresh_camera_path(win: &crate::window::Window) {
 fn timeline_bottom_bar(win: &crate::window::Window) -> (gtk::Revealer, crate::timeline::Timeline) {
     let timeline = crate::timeline::Timeline::new();
     timeline.set_track(win.camera_state().track);
+    timeline.set_effects(win.camera_state().effects);
+
+    timeline.connect_effects_changed(clone!(
+        #[weak]
+        win,
+        move |active| win.viewport().set_effects(active)
+    ));
 
     timeline.connect_live_rig(clone!(
         #[weak]
@@ -255,13 +262,13 @@ fn timeline_bottom_bar(win: &crate::window::Window) -> (gtk::Revealer, crate::ti
         #[weak]
         win,
         move || {
-            let track = win
+            let (track, effects) = win
                 .timeline_slot()
                 .borrow()
                 .as_ref()
-                .map(crate::timeline::Timeline::track)
+                .map(|timeline| (timeline.track(), timeline.effects()))
                 .unwrap_or_default();
-            crate::render_job::present(&win, track);
+            crate::render_job::present(&win, track, effects);
         }
     ));
 

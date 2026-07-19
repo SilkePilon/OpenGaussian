@@ -1,5 +1,6 @@
 mod app;
 mod chart_data;
+mod effect_inspector;
 mod gpu_mem;
 mod grading;
 mod metrics_chart;

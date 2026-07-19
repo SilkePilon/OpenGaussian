@@ -9,6 +9,7 @@ use og_io::export::video::{
     ffmpeg_status,
 };
 use og_viewer::CameraTrack;
+use og_viewer::effects::{Active, EffectTrack};
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -69,7 +70,7 @@ struct Ui {
     open_folder: gtk::Button,
 }
 
-pub fn present(win: &Window, track: CameraTrack) {
+pub fn present(win: &Window, track: CameraTrack, effects: EffectTrack) {
     if track.keys().len() < 2 {
         win.show_toast("Add at least two keys before rendering");
         return;
@@ -237,6 +238,8 @@ pub fn present(win: &Window, track: CameraTrack) {
         #[strong]
         track,
         #[strong]
+        effects,
+        #[strong]
         format,
         #[strong]
         quality,
@@ -255,7 +258,7 @@ pub fn present(win: &Window, track: CameraTrack) {
                 output: output.borrow().clone(),
             };
             ui.stack.set_visible_child_name("progress");
-            run(&win, ui.clone(), track.clone(), settings);
+            run(&win, ui.clone(), track.clone(), effects.clone(), settings);
         }
     ));
     ui.settings_footer(&start);
@@ -276,7 +279,7 @@ pub fn debug_render(win: &Window, track: CameraTrack, output: PathBuf) {
         quality: Quality::Low,
         output,
     };
-    run(win, ui, track, settings);
+    run(win, ui, track, EffectTrack::default(), settings);
 }
 
 fn default_path(win: &Window, format: VideoFormat) -> PathBuf {
@@ -400,7 +403,19 @@ fn build_ui(win: &Window, list: &gtk::ListBox) -> Ui {
     }
 }
 
-fn run(win: &Window, ui: Rc<Ui>, track: CameraTrack, settings: EncodeSettings) {
+/// The effects running at frame `index`, so a render lands on exactly the same
+/// moment the timeline shows while scrubbing.
+fn effects_for_frame(effects: &EffectTrack, index: u32, fps: u32) -> Vec<Active> {
+    effects.active_at(index as f32 / fps.max(1) as f32)
+}
+
+fn run(
+    win: &Window,
+    ui: Rc<Ui>,
+    track: CameraTrack,
+    effects: EffectTrack,
+    settings: EncodeSettings,
+) {
     let total = track.frame_count().max(1);
     let cancelled = Arc::new(AtomicBool::new(false));
     ui.cancel.set_sensitive(true);
@@ -464,8 +479,9 @@ fn run(win: &Window, ui: Rc<Ui>, track: CameraTrack, settings: EncodeSettings) {
                     failure = Some("the animation has no keys".to_owned());
                     break;
                 };
+                let frame_effects = effects_for_frame(&effects, index, settings.fps);
                 match viewport
-                    .render_frame(rig, settings.width, settings.height)
+                    .render_frame(rig, frame_effects, settings.width, settings.height)
                     .await
                 {
                     Ok(frame) => {
