@@ -290,6 +290,13 @@ fn timeline_bottom_bar(win: &crate::window::Window) -> (gtk::Revealer, crate::ti
         .reveal_child(false)
         .child(&timeline)
         .build();
+
+    #[cfg(debug_assertions)]
+    if std::env::var_os("OPENGAUSSIAN_AUTORUN_EFFECTS").is_some() {
+        revealer.set_reveal_child(true);
+        timeline.debug_demo_effects();
+    }
+
     (revealer, timeline)
 }
 

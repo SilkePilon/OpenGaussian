@@ -484,6 +484,31 @@ impl Timeline {
         self.changed();
     }
 
+    /// Drops one clip of every family across the timeline, so the lanes can be
+    /// exercised without clicking through the library.
+    #[cfg(debug_assertions)]
+    pub fn debug_demo_effects(&self) {
+        let duration = self.imp().track.borrow().duration_s;
+        let demo = [("Dissolve", 0u8), ("Wave", 1), ("Light Leak", 2)];
+        let mut effects = EffectTrack::default();
+        for (index, (name, lane)) in demo.into_iter().enumerate() {
+            let Some(effect) = og_viewer::Effect::default_for(name) else {
+                continue;
+            };
+            let start = duration * 0.2 * index as f32;
+            effects.add(EffectClip {
+                id: 0,
+                lane,
+                start_s: start,
+                end_s: (start + duration * 0.5).min(duration),
+                ease: og_viewer::Ease::InOut,
+                effect,
+            });
+        }
+        self.set_effects(effects);
+        self.seek(duration * 0.5);
+    }
+
     fn changed(&self) {
         self.push_effects();
         self.refresh();
