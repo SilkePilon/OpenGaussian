@@ -334,6 +334,7 @@ impl ImportPanel {
             let opts = ExtractOptions {
                 every_nth,
                 sharpness_window: if sharp.is_active() { every_nth } else { 0 },
+                sections: og_io::video::SectionList::new(),
             };
             panel.begin_video_import(video, opts);
         });

@@ -1,6 +1,6 @@
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use og_io::video::{ExtractOptions, extract_frames};
+use og_io::video::{ExtractOptions, SectionList, extract_frames};
 use std::path::Path;
 
 fn build_test_clip(out: &Path) -> bool {
@@ -71,6 +71,7 @@ fn extracts_every_nth_frame_from_test_clip() {
     let opts = ExtractOptions {
         every_nth: 10,
         sharpness_window: 0,
+        sections: SectionList::new(),
     };
     let report = extract_frames(&clip, &dest, &opts, |n| calls.push(n)).expect("extract_frames");
 
@@ -95,6 +96,7 @@ fn extracts_every_nth_frame_from_test_clip() {
     let opts = ExtractOptions {
         every_nth: 10,
         sharpness_window: 1,
+        sections: SectionList::new(),
     };
     let report =
         extract_frames(&clip, &dest_sharp, &opts, |n| last = n).expect("extract_frames sharp");
@@ -118,6 +120,7 @@ fn every_nth_zero_keeps_every_frame() {
     let opts = ExtractOptions {
         every_nth: 0,
         sharpness_window: 0,
+        sections: SectionList::new(),
     };
     let report = extract_frames(&clip, &dest, &opts, |_| {}).expect("extract_frames");
     assert_eq!(report.imported, 30, "every_nth == 0 behaves as 1");
@@ -137,6 +140,7 @@ fn garbage_file_errors_instead_of_hanging() {
     let opts = ExtractOptions {
         every_nth: 1,
         sharpness_window: 0,
+        sections: SectionList::new(),
     };
     let result = extract_frames(&bogus, &tmp.path().join("frames"), &opts, |_| {});
     assert!(result.is_err(), "garbage input must error, not hang");
@@ -152,6 +156,7 @@ fn missing_file_is_an_error() {
     let opts = ExtractOptions {
         every_nth: 1,
         sharpness_window: 0,
+        sections: SectionList::new(),
     };
     let result = extract_frames(
         &tmp.path().join("does_not_exist.mp4"),

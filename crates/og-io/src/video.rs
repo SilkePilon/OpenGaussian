@@ -7,10 +7,141 @@ use std::path::Path;
 
 const JPEG_QUALITY: u8 = 92;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Section {
+    pub start_s: f64,
+    pub end_s: f64,
+}
+
+impl Section {
+    pub fn new(a: f64, b: f64) -> Self {
+        Self {
+            start_s: a.min(b).max(0.0),
+            end_s: a.max(b).max(0.0),
+        }
+    }
+
+    pub fn duration_s(&self) -> f64 {
+        self.end_s - self.start_s
+    }
+
+    pub fn contains(&self, t: f64) -> bool {
+        t >= self.start_s && t <= self.end_s
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Start,
+    End,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SectionList(Vec<Section>);
+
+impl SectionList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_sections(sections: Vec<Section>) -> Self {
+        let mut list = Self::default();
+        for section in sections {
+            list.insert(section);
+        }
+        list
+    }
+
+    pub fn as_slice(&self) -> &[Section] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn total_duration_s(&self) -> f64 {
+        self.0.iter().map(Section::duration_s).sum()
+    }
+
+    pub fn insert(&mut self, section: Section) {
+        if section.duration_s() <= 0.0 {
+            return;
+        }
+        self.0.push(section);
+        self.normalise();
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        if index < self.0.len() {
+            self.0.remove(index);
+        }
+    }
+
+    pub fn set_edge(&mut self, index: usize, edge: Edge, t: f64) -> usize {
+        let Some(current) = self.0.get(index).copied() else {
+            return index;
+        };
+        let moved = match edge {
+            Edge::Start => Section::new(t, current.end_s),
+            Edge::End => Section::new(current.start_s, t),
+        };
+        if moved.duration_s() <= 0.0 {
+            return index;
+        }
+        self.0[index] = moved;
+        self.normalise();
+        self.0
+            .iter()
+            .position(|s| s.contains(moved.start_s) && s.contains(moved.end_s))
+            .unwrap_or(0)
+    }
+
+    pub fn index_at(&self, t: f64) -> Option<usize> {
+        self.0.iter().position(|s| s.contains(t))
+    }
+
+    pub fn edge_at(&self, t: f64, tolerance_s: f64) -> Option<(usize, Edge)> {
+        let mut best: Option<(usize, Edge, f64)> = None;
+        for (index, section) in self.0.iter().enumerate() {
+            for (edge, at) in [(Edge::Start, section.start_s), (Edge::End, section.end_s)] {
+                let distance = (at - t).abs();
+                if distance <= tolerance_s && best.as_ref().is_none_or(|(_, _, b)| distance < *b) {
+                    best = Some((index, edge, distance));
+                }
+            }
+        }
+        best.map(|(index, edge, _)| (index, edge))
+    }
+
+    fn normalise(&mut self) {
+        self.0.sort_by(|a, b| {
+            a.start_s
+                .partial_cmp(&b.start_s)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut merged: Vec<Section> = Vec::with_capacity(self.0.len());
+        for section in self.0.drain(..) {
+            match merged.last_mut() {
+                Some(last) if section.start_s <= last.end_s => {
+                    last.end_s = last.end_s.max(section.end_s);
+                }
+                _ => merged.push(section),
+            }
+        }
+        self.0 = merged;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ExtractOptions {
     pub every_nth: u32,
     pub sharpness_window: u32,
+    pub sections: SectionList,
 }
 
 pub fn extract_frames(
@@ -184,4 +315,105 @@ fn write_jpeg(img: &RgbImage, dest_dir: &Path, index: u32) -> Result<(), ImportE
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY);
     img.write_with_encoder(encoder)
         .map_err(|e| ImportError::Decode(format!("jpeg encode failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_orders_the_pair() {
+        assert_eq!(Section::new(3.0, 1.0), Section::new(1.0, 3.0));
+        assert_eq!(Section::new(1.0, 3.0).duration_s(), 2.0);
+    }
+
+    #[test]
+    fn insert_keeps_the_list_sorted() {
+        let mut list = SectionList::new();
+        list.insert(Section::new(5.0, 6.0));
+        list.insert(Section::new(1.0, 2.0));
+        assert_eq!(
+            list.as_slice(),
+            &[Section::new(1.0, 2.0), Section::new(5.0, 6.0)]
+        );
+    }
+
+    #[test]
+    fn overlapping_inserts_merge() {
+        let mut list = SectionList::new();
+        list.insert(Section::new(1.0, 3.0));
+        list.insert(Section::new(2.0, 5.0));
+        assert_eq!(list.as_slice(), &[Section::new(1.0, 5.0)]);
+
+        list.insert(Section::new(7.0, 8.0));
+        list.insert(Section::new(4.0, 7.5));
+        assert_eq!(list.as_slice(), &[Section::new(1.0, 8.0)]);
+    }
+
+    #[test]
+    fn touching_sections_merge() {
+        let mut list = SectionList::new();
+        list.insert(Section::new(1.0, 2.0));
+        list.insert(Section::new(2.0, 3.0));
+        assert_eq!(list.as_slice(), &[Section::new(1.0, 3.0)]);
+    }
+
+    #[test]
+    fn zero_length_inserts_are_ignored() {
+        let mut list = SectionList::new();
+        list.insert(Section::new(2.0, 2.0));
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn remove_drops_one_section() {
+        let mut list =
+            SectionList::from_sections(vec![Section::new(1.0, 2.0), Section::new(4.0, 5.0)]);
+        list.remove(0);
+        assert_eq!(list.as_slice(), &[Section::new(4.0, 5.0)]);
+        list.remove(9);
+        assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn set_edge_moves_one_side_and_reports_the_new_index() {
+        let mut list =
+            SectionList::from_sections(vec![Section::new(1.0, 2.0), Section::new(4.0, 5.0)]);
+        let index = list.set_edge(0, Edge::End, 3.0);
+        assert_eq!(index, 0);
+        assert_eq!(list.as_slice()[0], Section::new(1.0, 3.0));
+
+        let index = list.set_edge(0, Edge::End, 4.5);
+        assert_eq!(list.as_slice(), &[Section::new(1.0, 5.0)]);
+        assert_eq!(index, 0, "the merged section keeps the dragged index");
+    }
+
+    #[test]
+    fn set_edge_dragged_past_the_far_side_flips_it() {
+        let mut list = SectionList::from_sections(vec![Section::new(1.0, 2.0)]);
+        list.set_edge(0, Edge::Start, 3.0);
+        assert_eq!(list.as_slice(), &[Section::new(2.0, 3.0)]);
+    }
+
+    #[test]
+    fn index_at_finds_the_covering_section() {
+        let list = SectionList::from_sections(vec![Section::new(1.0, 2.0), Section::new(4.0, 5.0)]);
+        assert_eq!(list.index_at(1.5), Some(0));
+        assert_eq!(list.index_at(4.5), Some(1));
+        assert_eq!(list.index_at(3.0), None);
+    }
+
+    #[test]
+    fn edge_at_prefers_the_nearest_edge_in_tolerance() {
+        let list = SectionList::from_sections(vec![Section::new(1.0, 2.0)]);
+        assert_eq!(list.edge_at(1.05, 0.1), Some((0, Edge::Start)));
+        assert_eq!(list.edge_at(1.97, 0.1), Some((0, Edge::End)));
+        assert_eq!(list.edge_at(1.5, 0.1), None);
+    }
+
+    #[test]
+    fn total_duration_sums_the_sections() {
+        let list = SectionList::from_sections(vec![Section::new(1.0, 2.0), Section::new(4.0, 6.0)]);
+        assert_eq!(list.total_duration_s(), 3.0);
+    }
 }
