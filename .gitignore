@@ -2,3 +2,7 @@
 target/
 /vendor/sfm
 /vendor/testdata
+
+# flatpak-builder scratch
+flatpak/.build/
+flatpak/.flatpak-builder/
