@@ -502,11 +502,48 @@ async fn temp_beside(path: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
     .context("temporary file task failed")?
 }
 
+/// The mode exports land with on Unix.
+///
+/// [`tempfile::NamedTempFile`] deliberately creates 0600 files and
+/// [`tempfile::NamedTempFile::persist`] keeps that mode, but an export is a
+/// user-facing artifact people copy to servers and hand to other tools, so it
+/// has to be readable like anything else the user creates.
+///
+/// The faithful value would be `0o666 & !umask`, but reading the umask means
+/// the `umask(0); umask(old)` round trip, which is a process-wide race — and
+/// this runs on a `spawn_blocking` worker in a threaded app, so another thread
+/// creating a file during that window would see mode 0. A crate that caches the
+/// umask safely would be a new dependency. 0644 is therefore fixed: it matches
+/// the default umask (022), and the tradeoff is that a user with an unusual
+/// umask (say 077) gets a more permissive export than their other files.
+#[cfg(unix)]
+const EXPORT_MODE: u32 = 0o644;
+
+/// Give a finished export the normal file mode instead of the temp file's 0600.
+///
+/// Applied to the temp file before the rename so the export is never briefly
+/// visible at its final path with the wrong mode.
+#[cfg(unix)]
+fn relax_temp_permissions(temp: &tempfile::NamedTempFile) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(EXPORT_MODE))
+}
+
+#[cfg(not(unix))]
+fn relax_temp_permissions(_temp: &tempfile::NamedTempFile) -> std::io::Result<()> {
+    // Non-Unix platforms have no umask and `NamedTempFile` does not restrict
+    // the file, so there is nothing to undo.
+    Ok(())
+}
+
 /// Rename a completed export into place, replacing any previous file.
 async fn persist(temp: tempfile::NamedTempFile, path: &Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let dest = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        relax_temp_permissions(&temp)
+            .with_context(|| format!("setting permissions on the export for {}", dest.display()))?;
         temp.persist(&dest)
             .with_context(|| format!("writing {}", dest.display()))?;
         anyhow::Ok(())
@@ -619,6 +656,37 @@ mod tests {
         let temp = temp_beside(&dest).await.unwrap();
         std::fs::write(temp.path(), b"newer").unwrap();
         persist(temp, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"newer");
+    }
+
+    /// Exports must land with the normal file mode, not the temp file's 0600.
+    ///
+    /// Every format persists through [`persist`], so this covers PLY, SPZ, SOG
+    /// and glTF at once — the format-specific code above only ever writes into
+    /// the handle this hands over.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persisted_exports_are_world_readable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("scene.spz");
+
+        let temp = temp_beside(&dest).await.unwrap();
+        // The behaviour being corrected: tempfile hands back an owner-only file.
+        assert_eq!(mode_of(temp.path()), 0o600, "tempfile still creates 0600");
+        std::fs::write(temp.path(), b"payload").unwrap();
+        persist(temp, &dest).await.unwrap();
+        assert_eq!(mode_of(&dest), EXPORT_MODE, "export must not stay 0600");
+
+        // Re-exporting over a 0600 file repairs it rather than inheriting it.
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let temp = temp_beside(&dest).await.unwrap();
+        std::fs::write(temp.path(), b"newer").unwrap();
+        persist(temp, &dest).await.unwrap();
+        assert_eq!(mode_of(&dest), EXPORT_MODE);
         assert_eq!(std::fs::read(&dest).unwrap(), b"newer");
     }
 
