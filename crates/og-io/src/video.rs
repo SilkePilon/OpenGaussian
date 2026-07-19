@@ -82,23 +82,27 @@ impl SectionList {
         }
     }
 
-    pub fn set_edge(&mut self, index: usize, edge: Edge, t: f64) -> usize {
+    pub fn set_edge(&mut self, index: usize, edge: Edge, t: f64) -> (usize, Edge) {
         let Some(current) = self.0.get(index).copied() else {
-            return index;
+            return (index, edge);
         };
-        let moved = match edge {
-            Edge::Start => Section::new(t, current.end_s),
-            Edge::End => Section::new(current.start_s, t),
+        let anchor = match edge {
+            Edge::Start => current.end_s,
+            Edge::End => current.start_s,
         };
+        let moved = Section::new(anchor, t);
         if moved.duration_s() <= 0.0 {
-            return index;
+            return (index, edge);
         }
+        let dragged = if t <= anchor { Edge::Start } else { Edge::End };
         self.0[index] = moved;
         self.normalise();
-        self.0
+        let index = self
+            .0
             .iter()
             .position(|s| s.contains(moved.start_s) && s.contains(moved.end_s))
-            .unwrap_or(0)
+            .unwrap_or(0);
+        (index, dragged)
     }
 
     pub fn index_at(&self, t: f64) -> Option<usize> {
@@ -535,20 +539,48 @@ mod tests {
     fn set_edge_moves_one_side_and_reports_the_new_index() {
         let mut list =
             SectionList::from_sections(vec![Section::new(1.0, 2.0), Section::new(4.0, 5.0)]);
-        let index = list.set_edge(0, Edge::End, 3.0);
-        assert_eq!(index, 0);
+        let (index, edge) = list.set_edge(0, Edge::End, 3.0);
+        assert_eq!((index, edge), (0, Edge::End));
         assert_eq!(list.as_slice()[0], Section::new(1.0, 3.0));
 
-        let index = list.set_edge(0, Edge::End, 4.5);
+        let (index, edge) = list.set_edge(0, Edge::End, 4.5);
         assert_eq!(list.as_slice(), &[Section::new(1.0, 5.0)]);
         assert_eq!(index, 0, "the merged section keeps the dragged index");
+        assert_eq!(edge, Edge::End);
     }
 
     #[test]
     fn set_edge_dragged_past_the_far_side_flips_it() {
         let mut list = SectionList::from_sections(vec![Section::new(1.0, 2.0)]);
-        list.set_edge(0, Edge::Start, 3.0);
+        let (index, edge) = list.set_edge(0, Edge::Start, 3.0);
         assert_eq!(list.as_slice(), &[Section::new(2.0, 3.0)]);
+        assert_eq!((index, edge), (0, Edge::End));
+    }
+
+    #[test]
+    fn dragging_an_edge_past_the_far_side_keeps_the_anchor() {
+        let mut list = SectionList::from_sections(vec![Section::new(2.0, 8.0)]);
+        let mut held = (0usize, Edge::End);
+        for (t, want) in [
+            (7.0, Section::new(2.0, 7.0)),
+            (5.0, Section::new(2.0, 5.0)),
+            (3.0, Section::new(2.0, 3.0)),
+            (1.5, Section::new(1.5, 2.0)),
+            (1.0, Section::new(1.0, 2.0)),
+            (0.5, Section::new(0.5, 2.0)),
+            (4.0, Section::new(2.0, 4.0)),
+            (9.0, Section::new(2.0, 9.0)),
+        ] {
+            held = list.set_edge(held.0, held.1, t);
+            assert_eq!(list.as_slice(), &[want], "after dragging to {t}");
+        }
+    }
+
+    #[test]
+    fn set_edge_on_a_missing_index_is_a_no_op() {
+        let mut list = SectionList::from_sections(vec![Section::new(1.0, 2.0)]);
+        assert_eq!(list.set_edge(7, Edge::Start, 5.0), (7, Edge::Start));
+        assert_eq!(list.as_slice(), &[Section::new(1.0, 2.0)]);
     }
 
     #[test]

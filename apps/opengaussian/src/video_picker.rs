@@ -306,7 +306,7 @@ where
             match state.drag.get() {
                 Some((index, edge)) => {
                     let moved = state.sections.borrow_mut().set_edge(index, edge, t);
-                    state.drag.set(Some((moved, edge)));
+                    state.drag.set(Some(moved));
                 }
                 None => {
                     state.playhead_s.set(t);
