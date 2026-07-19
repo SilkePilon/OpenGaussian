@@ -226,11 +226,11 @@ pub fn write_glb(mut w: impl Write, splats: &SplatBuffers) -> Result<(), GltfErr
 
     let mut json_bytes = serde_json::to_vec(&json).map_err(|e| GltfError::Encode(e.to_string()))?;
     // Chunks are 4-byte aligned: JSON pads with spaces, BIN pads with zeros.
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
     let mut bin_bytes = bin.data;
-    while bin_bytes.len() % 4 != 0 {
+    while !bin_bytes.len().is_multiple_of(4) {
         bin_bytes.push(0);
     }
 
