@@ -3,7 +3,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::AppSink;
 use image::RgbImage;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const JPEG_QUALITY: u8 = 92;
 
@@ -164,13 +164,14 @@ pub fn extract_frames(
     let pipeline = gst::parse::launch(&desc)
         .map_err(|e| ImportError::Gst(format!("pipeline construction failed: {e}")))?;
 
-    let result = run_pipeline(&pipeline, dest_dir, opts, &mut progress);
+    let result = run_pipeline(&pipeline, &video, dest_dir, opts, &mut progress);
     let _ = pipeline.set_state(gst::State::Null);
     result
 }
 
 fn run_pipeline(
     pipeline: &gst::Element,
+    video: &Path,
     dest_dir: &Path,
     opts: &ExtractOptions,
     progress: &mut impl FnMut(u32),
@@ -193,29 +194,49 @@ fn run_pipeline(
         .map_err(|e| ImportError::Gst(format!("failed to start pipeline: {e}")))?;
 
     let mut state = ExtractState::new(opts);
+    let mut skipped: Vec<(PathBuf, String)> = Vec::new();
     if opts.sections.is_empty() {
         pump_frames(&sink, &bus, dest_dir, &mut state, None, progress)?;
     } else {
-        if pipeline.state(gst::ClockTime::from_seconds(10)).0.is_err() {
-            return pump_linear(&sink, &bus, dest_dir, opts, progress);
+        let (change, reached, _pending) = pipeline.state(gst::ClockTime::from_seconds(10));
+        if change.is_err() || reached != gst::State::Playing {
+            return pump_linear(&sink, &bus, video, dest_dir, opts, progress);
         }
         for section in opts.sections.as_slice() {
             if !seek_to(pipeline, section.start_s) {
-                return pump_linear(&sink, &bus, dest_dir, opts, progress);
+                if state.written == 0 && state.decoded == 0 {
+                    return pump_linear(&sink, &bus, video, dest_dir, opts, progress);
+                }
+                return Err(ImportError::Decode(format!(
+                    "seek to section {} failed after {} frames were written",
+                    section_label(section),
+                    state.written
+                )));
             }
+            let before = state.written;
             state.start_window();
             pump_frames(&sink, &bus, dest_dir, &mut state, Some(*section), progress)?;
+            if state.written == before {
+                skipped.push((video.to_path_buf(), empty_section_reason(section)));
+            }
         }
     }
-    state.flush(dest_dir)?;
 
     if state.decoded == 0 {
         return Err(ImportError::Decode("video produced no frames".into()));
     }
     Ok(ImportReport {
         imported: state.written,
-        skipped: Vec::new(),
+        skipped,
     })
+}
+
+fn section_label(section: &Section) -> String {
+    format!("{:.2}s-{:.2}s", section.start_s, section.end_s)
+}
+
+fn empty_section_reason(section: &Section) -> String {
+    format!("no frames in section {}", section_label(section))
 }
 
 fn seek_to(pipeline: &gst::Element, seconds: f64) -> bool {
@@ -297,8 +318,10 @@ fn pump_frames(
 ) -> Result<(), ImportError> {
     loop {
         if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
-            let seconds = sample_seconds(&sample);
-            if let (Some(section), Some(t)) = (section, seconds) {
+            if let Some(section) = section {
+                let Some(t) = sample_seconds(&sample) else {
+                    continue;
+                };
                 if t > section.end_s {
                     state.flush(dest_dir)?;
                     return Ok(());
@@ -322,28 +345,34 @@ fn pump_frames(
 fn pump_linear(
     sink: &AppSink,
     bus: &gst::Bus,
+    video: &Path,
     dest_dir: &Path,
     opts: &ExtractOptions,
     progress: &mut impl FnMut(u32),
 ) -> Result<ImportReport, ImportError> {
     let mut state = ExtractState::new(opts);
-    let mut inside = false;
+    let mut per_section = vec![0u32; opts.sections.len()];
+    let mut inside: Option<usize> = None;
     loop {
         if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
             let Some(t) = sample_seconds(&sample) else {
                 continue;
             };
-            let wanted = opts.sections.index_at(t).is_some();
-            if wanted && !inside {
+            let wanted = opts.sections.index_at(t);
+            if wanted != inside {
+                if let Some(index) = inside {
+                    let before = state.written;
+                    state.flush(dest_dir)?;
+                    per_section[index] += state.written - before;
+                }
                 state.start_window();
             }
-            if !wanted && inside {
-                state.flush(dest_dir)?;
-            }
             inside = wanted;
-            if wanted {
+            if let Some(index) = wanted {
+                let before = state.written;
                 let frame = sample_to_rgb(&sample)?;
                 state.accept(frame, dest_dir)?;
+                per_section[index] += state.written - before;
                 progress(state.decoded);
             }
         } else if sink.is_eos() {
@@ -352,15 +381,27 @@ fn pump_linear(
             return Err(ImportError::Decode(bus_error_text(&msg)));
         }
     }
-    state.flush(dest_dir)?;
+    if let Some(index) = inside {
+        let before = state.written;
+        state.flush(dest_dir)?;
+        per_section[index] += state.written - before;
+    }
     if state.decoded == 0 {
         return Err(ImportError::Decode(
             "the selected sections produced no frames".into(),
         ));
     }
+    let skipped = opts
+        .sections
+        .as_slice()
+        .iter()
+        .zip(per_section)
+        .filter(|(_, written)| *written == 0)
+        .map(|(section, _)| (video.to_path_buf(), empty_section_reason(section)))
+        .collect();
     Ok(ImportReport {
         imported: state.written,
-        skipped: Vec::new(),
+        skipped,
     })
 }
 
@@ -530,5 +571,107 @@ mod tests {
     fn total_duration_sums_the_sections() {
         let list = SectionList::from_sections(vec![Section::new(1.0, 2.0), Section::new(4.0, 6.0)]);
         assert_eq!(list.total_duration_s(), 3.0);
+    }
+
+    const TEST_W: u32 = 8;
+    const TEST_H: u32 = 8;
+
+    fn rgb_buffer(pts: Option<gst::ClockTime>) -> gst::Buffer {
+        let mut buffer = gst::Buffer::with_size((TEST_W * TEST_H * 3) as usize)
+            .expect("allocate an RGB test buffer");
+        {
+            let b = buffer.get_mut().expect("buffer is uniquely owned");
+            b.set_pts(pts);
+            b.set_dts(gst::ClockTime::NONE);
+            b.map_writable()
+                .expect("buffer is writable")
+                .as_mut_slice()
+                .fill(0x40);
+        }
+        buffer
+    }
+
+    fn pump_with_timestamps(
+        section: Option<Section>,
+        stamps: &[Option<gst::ClockTime>],
+    ) -> (u32, u32) {
+        gst::init().expect("gst init");
+        let pipeline = gst::parse::launch(
+            "appsrc name=src format=time is-live=false \
+             ! appsink name=sink sync=false",
+        )
+        .expect("parse appsrc pipeline");
+        let bin = pipeline
+            .clone()
+            .downcast::<gst::Bin>()
+            .expect("pipeline is a bin");
+        let src = bin
+            .by_name("src")
+            .and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok())
+            .expect("appsrc");
+        let sink = bin
+            .by_name("sink")
+            .and_then(|e| e.downcast::<AppSink>().ok())
+            .expect("appsink");
+        src.set_caps(Some(
+            &gst::Caps::builder("video/x-raw")
+                .field("format", "RGB")
+                .field("width", TEST_W as i32)
+                .field("height", TEST_H as i32)
+                .field("framerate", gst::Fraction::new(30, 1))
+                .build(),
+        ));
+
+        let bus = pipeline.bus().expect("bus");
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("appsrc pipeline to playing");
+        for stamp in stamps {
+            src.push_buffer(rgb_buffer(*stamp)).expect("push buffer");
+        }
+        src.end_of_stream().expect("end of stream");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let opts = ExtractOptions {
+            every_nth: 1,
+            sharpness_window: 0,
+            sections: SectionList::new(),
+        };
+        let mut state = ExtractState::new(&opts);
+        let result = pump_frames(&sink, &bus, tmp.path(), &mut state, section, &mut |_| {});
+        let _ = pipeline.set_state(gst::State::Null);
+        result.expect("pump_frames");
+        (state.decoded, state.written)
+    }
+
+    #[test]
+    fn a_section_drops_samples_without_a_timestamp() {
+        let (decoded, written) = pump_with_timestamps(
+            Some(Section::new(0.0, 1.0)),
+            &[
+                Some(gst::ClockTime::from_mseconds(500)),
+                None,
+                Some(gst::ClockTime::from_seconds(5)),
+            ],
+        );
+        assert_eq!(
+            decoded, 1,
+            "only the in-section stamped buffer may be decoded"
+        );
+        assert_eq!(written, 1);
+    }
+
+    #[test]
+    fn whole_video_mode_still_accepts_samples_without_a_timestamp() {
+        let (decoded, written) = pump_with_timestamps(
+            None,
+            &[
+                Some(gst::ClockTime::from_mseconds(500)),
+                None,
+                Some(gst::ClockTime::from_seconds(5)),
+            ],
+        );
+        assert_eq!(decoded, 3, "with no section every buffer is kept");
+        assert_eq!(written, 3);
     }
 }

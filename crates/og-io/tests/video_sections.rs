@@ -135,6 +135,44 @@ fn an_empty_section_list_extracts_the_whole_clip() {
 }
 
 #[test]
+fn a_section_with_no_frames_is_reported_as_skipped() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let clip = tmp.path().join("colours.mp4");
+    if !build_colour_clip(&clip) {
+        return;
+    }
+
+    let dest = tmp.path().join("frames_gap");
+    let opts = ExtractOptions {
+        every_nth: 1,
+        sharpness_window: 0,
+        sections: SectionList::from_sections(vec![
+            Section::new(1.1, 1.9),
+            Section::new(60.0, 70.0),
+        ]),
+    };
+    let report = extract_frames(&clip, &dest, &opts, |_| {}).expect("extract_frames");
+
+    assert!(
+        report.imported > 0,
+        "the healthy section still yields frames"
+    );
+    assert_eq!(frames(&dest).len() as u32, report.imported);
+    assert_eq!(
+        report.skipped.len(),
+        1,
+        "the frame-less section is reported once, got {:?}",
+        report.skipped
+    );
+    let (path, reason) = &report.skipped[0];
+    assert_eq!(path, &clip.canonicalize().expect("canonical clip path"));
+    assert!(
+        reason.starts_with("no frames in section") && reason.contains("60.00s-70.00s"),
+        "the reason names the empty range, got {reason}"
+    );
+}
+
+#[test]
 fn a_section_past_the_end_yields_an_error_not_a_hang() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let clip = tmp.path().join("colours.mp4");
