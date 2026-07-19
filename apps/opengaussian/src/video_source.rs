@@ -185,6 +185,12 @@ where
         }
     ));
 
+    dialog.connect_closed(clone!(
+        #[strong]
+        cancel,
+        move |_| cancel.store(true, Ordering::Relaxed)
+    ));
+
     dialog.present(Some(win));
 }
 

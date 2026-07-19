@@ -111,29 +111,28 @@ fn present(win: &crate::window::Window, on_ready: Option<ReadyFn>) {
             crate::runtime().spawn_blocking(move || {
                 let _ = tx.send(Msg::Installed(youtube::install(&dest, &flag)));
             });
-            let cancel = cancel.clone();
             let ready = ready.clone();
             glib::spawn_future_local(async move {
                 while let Some(msg) = rx.recv().await {
                     let Msg::Installed(result) = msg else {
                         continue;
                     };
-                    let dismissed = cancel.load(Ordering::Relaxed);
                     let ready_fn = ready.borrow_mut().take();
                     dialog.close();
-                    let outcome = match result {
-                        Ok(bin) => {
-                            win.show_toast("yt-dlp installed");
-                            if dismissed { None } else { Some(bin) }
-                        }
-                        Err(youtube::YoutubeError::Cancelled) => None,
-                        Err(e) => {
-                            win.show_toast(&format!("yt-dlp install failed: {e}"));
-                            None
-                        }
-                    };
                     if let Some(f) = ready_fn {
-                        f(outcome);
+                        match result {
+                            Ok(bin) => {
+                                win.show_toast("yt-dlp installed");
+                                f(Some(bin));
+                            }
+                            Err(youtube::YoutubeError::Cancelled) => {
+                                f(None);
+                            }
+                            Err(e) => {
+                                win.show_toast(&format!("yt-dlp install failed: {e}"));
+                                f(None);
+                            }
+                        }
                     }
                 }
             });
