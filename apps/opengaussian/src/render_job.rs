@@ -196,7 +196,7 @@ pub fn present(win: &Window, track: CameraTrack, effects: EffectTrack) {
         win,
         move |_| {
             let current = output.borrow().clone();
-            let dialog_parent = win.clone();
+            let file_parent = dialog_parent(&win);
             let file_dialog = gtk::FileDialog::builder()
                 .title("Render To")
                 .initial_name(
@@ -220,9 +220,9 @@ pub fn present(win: &Window, track: CameraTrack, effects: EffectTrack) {
             };
             let _ = dialog;
             if pick_folder {
-                file_dialog.select_folder(Some(&dialog_parent), gio::Cancellable::NONE, finish);
+                file_dialog.select_folder(Some(&file_parent), gio::Cancellable::NONE, finish);
             } else {
-                file_dialog.save(Some(&dialog_parent), gio::Cancellable::NONE, finish);
+                file_dialog.save(Some(&file_parent), gio::Cancellable::NONE, finish);
             }
         }
     ));
@@ -263,13 +263,23 @@ pub fn present(win: &Window, track: CameraTrack, effects: EffectTrack) {
     ));
     ui.settings_footer(&start);
 
-    ui.dialog.present(Some(win));
+    ui.dialog.present(Some(&dialog_parent(win)));
+}
+
+/// The window the render dialog belongs to. Render Video is pressed on the 3D
+/// view's timeline, so the dialog opens there rather than behind it on the main
+/// window; with the 3D view closed the main window takes it.
+fn dialog_parent(win: &Window) -> gtk::Window {
+    match win.viewer_window_slot().borrow().clone() {
+        Some(viewer) => viewer.upcast(),
+        None => win.clone().upcast(),
+    }
 }
 
 #[cfg(debug_assertions)]
 pub fn debug_render(win: &Window, track: CameraTrack, output: PathBuf) {
     let ui = Rc::new(build_ui(win, &gtk::ListBox::new()));
-    ui.dialog.present(Some(win));
+    ui.dialog.present(Some(&dialog_parent(win)));
     ui.stack.set_visible_child_name("progress");
     let settings = EncodeSettings {
         format: VideoFormat::H264,
