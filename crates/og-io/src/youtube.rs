@@ -273,6 +273,24 @@ fn last_line(text: &str) -> String {
         .to_owned()
 }
 
+pub fn existing_download(dest_dir: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() {
+        return None;
+    }
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dest_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_stem().is_some_and(|s| s == id)
+                && p.extension().is_none_or(|e| e != "part")
+                && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
 pub fn download(
     bin: &Path,
     url: &str,
@@ -357,24 +375,42 @@ fn run_download(
             Err(err) => {
                 if let Ok(mut child) = child.lock() {
                     let _ = child.kill();
-                    let _ = child.wait();
                 }
+                let _ = wait_without_holding_the_lock(&child);
                 let _ = stderr_thread.join();
                 Err(err)
             }
-            Ok(()) => {
-                let stderr_text = stderr_thread.join().unwrap_or_default();
-                match child.lock().expect("child lock").wait() {
-                    Err(err) => Err(YoutubeError::Io(err)),
-                    Ok(_) if cancel.load(Ordering::Relaxed) => Err(YoutubeError::Cancelled),
-                    Ok(status) if status.success() => Ok(()),
-                    Ok(_) => Err(classify_failure(&last_line(&stderr_text))),
+            Ok(()) => match wait_without_holding_the_lock(&child) {
+                Err(err) => {
+                    let _ = stderr_thread.join();
+                    Err(YoutubeError::Io(err))
                 }
-            }
+                Ok(status) => {
+                    let stderr_text = stderr_thread.join().unwrap_or_default();
+                    match status {
+                        _ if cancel.load(Ordering::Relaxed) => Err(YoutubeError::Cancelled),
+                        s if s.success() => Ok(()),
+                        _ => Err(classify_failure(&last_line(&stderr_text))),
+                    }
+                }
+            },
         };
         done.store(true, Ordering::Relaxed);
         result
     })
+}
+
+const WAIT_POLL_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn wait_without_holding_the_lock(
+    child: &Mutex<std::process::Child>,
+) -> std::io::Result<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.lock().expect("child lock").try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(WAIT_POLL_DELAY);
+    }
 }
 
 fn pump_progress(
@@ -658,6 +694,52 @@ mod tests {
             "cancel waited for the stalled child"
         );
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancelling_after_the_pipes_close_does_not_wedge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let bin = fake_ytdlp(
+            tmp.path(),
+            "yt-dlp",
+            &ytdlp_script("echo 'dl:  1.0%:NA'\nexec 1>&-\nexec 2>&-\nexec sleep 30\n"),
+        );
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = download(&bin, "u", &dest, &cancel, &mut |_| {});
+            let _ = tx.send((result, std::fs::read_dir(&dest).map(|d| d.count())));
+        });
+        let (result, leftovers) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("cancel wedged behind a child that closed its pipes but kept running");
+        let err = result.unwrap_err();
+        assert!(matches!(err, YoutubeError::Cancelled), "{err:?}");
+        assert_eq!(leftovers.unwrap(), 0);
+    }
+
+    #[test]
+    fn existing_download_finds_a_previously_downloaded_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(existing_download(tmp.path(), "abc"), None);
+        std::fs::write(tmp.path().join("abc.mp4.part"), b"half").unwrap();
+        std::fs::write(tmp.path().join("abcdef.mp4"), b"other").unwrap();
+        std::fs::write(tmp.path().join("empty.mp4"), b"").unwrap();
+        assert_eq!(existing_download(tmp.path(), "abc"), None);
+        assert_eq!(existing_download(tmp.path(), "empty"), None);
+        std::fs::write(tmp.path().join("abc.mp4"), b"video").unwrap();
+        assert_eq!(
+            existing_download(tmp.path(), "abc"),
+            Some(tmp.path().join("abc.mp4"))
+        );
+        assert_eq!(existing_download(tmp.path(), "nope"), None);
+        assert_eq!(existing_download(&tmp.path().join("absent"), "abc"), None);
     }
 
     #[test]
