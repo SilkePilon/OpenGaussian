@@ -2,6 +2,7 @@ use gtk::{gdk, gdk_pixbuf, gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
 
+use crate::video_source::VIDEO_EXTENSIONS;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use glib::clone;
@@ -15,7 +16,6 @@ use std::time::Duration;
 
 const THUMB_SIZE: i32 = 96;
 const MAX_THUMBS: usize = 200;
-const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm"];
 
 enum JobEvent {
     Progress(u32),

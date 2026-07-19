@@ -17,7 +17,6 @@ enum Msg {
 
 type ReadyFn = Box<dyn Fn(PathBuf)>;
 
-#[allow(dead_code)]
 pub fn ensure<F: Fn(PathBuf) + 'static>(win: &crate::window::Window, on_ready: F) {
     if let Some(bin) = youtube::resolve() {
         on_ready(bin);

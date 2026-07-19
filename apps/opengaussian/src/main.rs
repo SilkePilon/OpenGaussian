@@ -11,6 +11,7 @@ mod stages;
 mod stat_tile;
 mod step_indicator;
 mod timeline;
+mod video_source;
 mod viewer_window;
 mod viewport;
 mod welcome;
