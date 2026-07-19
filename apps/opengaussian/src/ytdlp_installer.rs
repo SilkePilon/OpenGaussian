@@ -5,6 +5,7 @@ use libadwaita as adw;
 use adw::prelude::*;
 use glib::clone;
 use og_io::youtube;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,11 +16,11 @@ enum Msg {
     Updated(Result<String, youtube::YoutubeError>),
 }
 
-type ReadyFn = Box<dyn Fn(PathBuf)>;
+type ReadyFn = Box<dyn Fn(Option<PathBuf>)>;
 
-pub fn ensure<F: Fn(PathBuf) + 'static>(win: &crate::window::Window, on_ready: F) {
+pub fn ensure<F: Fn(Option<PathBuf>) + 'static>(win: &crate::window::Window, on_ready: F) {
     if let Some(bin) = youtube::resolve() {
-        on_ready(bin);
+        on_ready(Some(bin));
         return;
     }
     present(win, Some(Box::new(on_ready)));
@@ -86,7 +87,7 @@ fn present(win: &crate::window::Window, on_ready: Option<ReadyFn>) {
         .build();
 
     let cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-    let ready: Rc<Option<ReadyFn>> = Rc::new(on_ready);
+    let ready: Rc<RefCell<Option<ReadyFn>>> = Rc::new(RefCell::new(on_ready));
 
     install_btn.connect_clicked(clone!(
         #[weak]
@@ -118,16 +119,21 @@ fn present(win: &crate::window::Window, on_ready: Option<ReadyFn>) {
                         continue;
                     };
                     let dismissed = cancel.load(Ordering::Relaxed);
+                    let ready_fn = ready.borrow_mut().take();
                     dialog.close();
-                    match result {
+                    let outcome = match result {
                         Ok(bin) => {
                             win.show_toast("yt-dlp installed");
-                            if !dismissed && let Some(f) = ready.as_ref() {
-                                f(bin);
-                            }
+                            if dismissed { None } else { Some(bin) }
                         }
-                        Err(youtube::YoutubeError::Cancelled) => {}
-                        Err(e) => win.show_toast(&format!("yt-dlp install failed: {e}")),
+                        Err(youtube::YoutubeError::Cancelled) => None,
+                        Err(e) => {
+                            win.show_toast(&format!("yt-dlp install failed: {e}"));
+                            None
+                        }
+                    };
+                    if let Some(f) = ready_fn {
+                        f(outcome);
                     }
                 }
             });
@@ -171,7 +177,15 @@ fn present(win: &crate::window::Window, on_ready: Option<ReadyFn>) {
     dialog.connect_closed(clone!(
         #[strong]
         cancel,
-        move |_| cancel.store(true, Ordering::Relaxed)
+        #[strong]
+        ready,
+        move |_| {
+            cancel.store(true, Ordering::Relaxed);
+            let ready_fn = ready.borrow_mut().take();
+            if let Some(f) = ready_fn {
+                f(None);
+            }
+        }
     ));
     dialog.present(Some(win));
 }

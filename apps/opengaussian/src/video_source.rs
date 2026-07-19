@@ -145,29 +145,42 @@ where
         bar,
         #[weak]
         detail,
+        #[weak]
+        cancel_btn,
         #[strong]
         cancel,
         #[strong]
         on_video,
-        move |_| {
+        move |fetch_btn| {
             let url = entry.text().trim().to_owned();
             if !looks_like_url(&url) {
                 win.show_toast("Enter a full https:// video URL");
                 return;
             }
-            cancel.store(false, Ordering::Relaxed);
+            if win.project().is_none() {
+                win.show_toast("Open a project first");
+                return;
+            }
+            fetch_btn.set_sensitive(false);
             let ui = DownloadUi {
                 win: win.clone(),
                 dialog: dialog.clone(),
                 stack: stack.clone(),
                 bar: bar.clone(),
                 detail: detail.clone(),
+                fetch: fetch_btn.clone(),
+                cancel_btn: cancel_btn.clone(),
             };
             crate::ytdlp_installer::ensure(&win, {
                 let ui = ui.clone();
                 let cancel = cancel.clone();
                 let on_video = on_video.clone();
-                move |bin| start_download(&ui, bin, url.clone(), cancel.clone(), on_video.clone())
+                move |bin| match bin {
+                    Some(bin) => {
+                        start_download(&ui, bin, url.clone(), cancel.clone(), on_video.clone())
+                    }
+                    None => ui.back_to_url_page(),
+                }
             });
         }
     ));
@@ -182,6 +195,16 @@ struct DownloadUi {
     stack: gtk::Stack,
     bar: gtk::ProgressBar,
     detail: gtk::Label,
+    fetch: gtk::Button,
+    cancel_btn: gtk::Button,
+}
+
+impl DownloadUi {
+    fn back_to_url_page(&self) {
+        self.stack.set_visible_child_name("url");
+        self.cancel_btn.set_sensitive(true);
+        self.fetch.set_sensitive(true);
+    }
 }
 
 fn start_download<F>(
@@ -195,11 +218,14 @@ fn start_download<F>(
 {
     let Some(project) = ui.win.project() else {
         ui.win.show_toast("Open a project first");
+        ui.back_to_url_page();
         return;
     };
     let dest = project.borrow().source_dir();
 
+    cancel.store(false, Ordering::Relaxed);
     ui.stack.set_visible_child_name("progress");
+    ui.cancel_btn.set_sensitive(true);
     ui.bar.set_fraction(0.0);
     ui.bar.set_text(Some("Fetching video details…"));
     ui.detail.set_text(&url);
@@ -229,7 +255,7 @@ fn start_download<F>(
                     ui.detail.set_text(&info.title);
                     ui.bar.set_text(Some("Downloading…"));
                 }
-                Msg::Probed(Err(e)) => ui.detail.set_text(&format!("{e}")),
+                Msg::Probed(Err(_)) => ui.bar.set_text(Some("Downloading…")),
                 Msg::Progress(p) => {
                     ui.bar.set_fraction((p.percent / 100.0).clamp(0.0, 1.0));
                     ui.bar.set_text(Some(&match p.eta {
@@ -238,16 +264,24 @@ fn start_download<F>(
                     }));
                 }
                 Msg::Done(result) => {
-                    ui.dialog.close();
                     match result {
-                        Ok(path) => on_video(path),
-                        Err(youtube::YoutubeError::Cancelled) => {
-                            ui.win.show_toast("Download cancelled")
+                        Ok(path) => {
+                            ui.dialog.close();
+                            on_video(path);
                         }
-                        Err(e @ youtube::YoutubeError::Stale(_)) => ui
-                            .win
-                            .show_toast(&format!("{e} — use Update yt-dlp and try again")),
-                        Err(e) => ui.win.show_toast(&format!("Download failed: {e}")),
+                        Err(youtube::YoutubeError::Cancelled) => {
+                            ui.back_to_url_page();
+                            ui.win.show_toast("Download cancelled");
+                        }
+                        Err(e @ youtube::YoutubeError::Stale(_)) => {
+                            ui.back_to_url_page();
+                            ui.win
+                                .show_toast(&format!("{e} — use Update yt-dlp and try again"));
+                        }
+                        Err(e) => {
+                            ui.back_to_url_page();
+                            ui.win.show_toast(&format!("Download failed: {e}"));
+                        }
                     }
                     break;
                 }
