@@ -38,6 +38,12 @@ pub fn x_at_time(t: f64, width: f64, duration_s: f64) -> f64 {
     (t / duration_s).clamp(0.0, 1.0) * width
 }
 
+fn new_section_at(playhead_s: f64, duration_s: f64) -> Section {
+    let span = NEW_SECTION_S.min(duration_s.max(0.0));
+    let start = playhead_s.clamp(0.0, (duration_s - span).max(0.0));
+    Section::new(start, start + span)
+}
+
 fn row_labels(sections: &SectionList) -> Vec<(String, String)> {
     sections
         .as_slice()
@@ -63,6 +69,7 @@ struct State {
     drag: Cell<Option<(usize, Edge)>>,
     pending_in: Cell<Option<f64>>,
     whole_clip: Cell<bool>,
+    error_shown: Cell<bool>,
 }
 
 impl State {
@@ -95,6 +102,7 @@ where
         drag: Cell::new(None),
         pending_in: Cell::new(None),
         whole_clip: Cell::new(false),
+        error_shown: Cell::new(false),
     });
 
     let sink = gst::ElementFactory::make("gtk4paintablesink")
@@ -133,9 +141,13 @@ where
     play_btn.set_tooltip_text(Some("Play or pause the clip"));
     let set_in = gtk::Button::with_label("Set In");
     set_in.set_tooltip_text(Some("Start a section at the playhead"));
+    set_in.set_sensitive(false);
     let set_out = gtk::Button::with_label("Set Out");
     set_out.set_tooltip_text(Some("End the pending section at the playhead"));
+    set_out.set_sensitive(false);
     let add_section = gtk::Button::with_label("Add Section");
+    add_section.set_tooltip_text(Some("Add a short section at the playhead"));
+    add_section.set_sensitive(false);
 
     let transport = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     transport.append(&play_btn);
@@ -218,18 +230,25 @@ where
         let rows = rows.clone();
         let extract_btn = extract_btn.clone();
         let time_label = time_label.clone();
+        let set_in = set_in.clone();
         let set_out = set_out.clone();
+        let add_section = add_section.clone();
         let slot = slot.clone();
         Rc::new(move || {
             track.queue_draw();
+            let duration = state.duration_s.get();
+            let ready = duration > 0.0;
             extract_btn.set_sensitive(!state.sections.borrow().is_empty());
-            set_out.set_sensitive(state.pending_in.get().is_some());
+            set_in.set_sensitive(ready);
+            add_section.set_sensitive(ready);
+            set_out.set_sensitive(ready && state.pending_in.get().is_some());
             time_label.set_text(&format!(
                 "{} / {}",
                 format_timecode(state.playhead_s.get()),
-                format_timecode(state.duration_s.get())
+                format_timecode(duration)
             ));
-            let stale = state.shown.borrow().as_ref() != Some(&*state.sections.borrow());
+            let stale = state.drag.get().is_none()
+                && state.shown.borrow().as_ref() != Some(&*state.sections.borrow());
             if stale {
                 *state.shown.borrow_mut() = Some(state.sections.borrow().clone());
                 rebuild_rows(&rows, &state, &slot);
@@ -249,9 +268,11 @@ where
         let state = state.clone();
         let track = track.clone();
         let playbin = playbin.clone();
+        let play_btn = play_btn.clone();
         let refresh = refresh.clone();
         move |gesture, x, _| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
+            pause(&playbin, &play_btn);
             let width = f64::from(track.width());
             let duration = state.duration_s.get();
             let t = time_at_x(x, width, duration);
@@ -347,12 +368,9 @@ where
         let state = state.clone();
         let refresh = refresh.clone();
         move |_| {
-            let duration = state.duration_s.get();
-            let start = state.playhead_s.get();
-            let end = (start + NEW_SECTION_S).min(duration);
-            let start = (end - NEW_SECTION_S).max(0.0);
+            let section = new_section_at(state.playhead_s.get(), state.duration_s.get());
             state.take_whole_clip();
-            state.sections.borrow_mut().insert(Section::new(start, end));
+            state.sections.borrow_mut().insert(section);
             refresh();
         }
     });
@@ -361,7 +379,19 @@ where
         let state = state.clone();
         let playbin = playbin.clone();
         let refresh = refresh.clone();
+        let bus = playbin.bus();
+        let win = win.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            if let Some(bus) = bus.as_ref() {
+                while let Some(msg) = bus.pop() {
+                    if msg.type_() == gst::MessageType::Error && !state.error_shown.replace(true) {
+                        win.show_toast(&format!(
+                            "Could not play this video: {}",
+                            bus_error_text(&msg)
+                        ));
+                    }
+                }
+            }
             if state.duration_s.get() <= 0.0
                 && let Some(d) = playbin.query_duration::<gst::ClockTime>()
             {
@@ -424,6 +454,20 @@ where
 
     refresh();
     window.present();
+}
+
+fn pause(playbin: &gst::Element, play_btn: &gtk::Button) {
+    if playbin.current_state() == gst::State::Playing {
+        let _ = playbin.set_state(gst::State::Paused);
+    }
+    play_btn.set_icon_name("media-playback-start-symbolic");
+}
+
+fn bus_error_text(msg: &gst::Message) -> String {
+    match msg.view() {
+        gst::MessageView::Error(e) => e.error().to_string(),
+        _ => "unknown pipeline error".into(),
+    }
 }
 
 fn seek(playbin: &gst::Element, seconds: f64) {
@@ -501,7 +545,7 @@ fn rebuild_rows(rows: &gtk::ListBox, state: &Rc<State>, slot: &RefreshSlot) {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_timecode, row_labels, time_at_x, x_at_time};
+    use super::{NEW_SECTION_S, format_timecode, new_section_at, row_labels, time_at_x, x_at_time};
     use og_io::video::{Section, SectionList};
 
     #[test]
@@ -532,6 +576,24 @@ mod tests {
     fn a_zero_duration_clip_does_not_divide_by_zero() {
         assert_eq!(time_at_x(100.0, 400.0, 0.0), 0.0);
         assert_eq!(x_at_time(5.0, 400.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_new_section_stays_inside_the_clip() {
+        let section = new_section_at(0.0, 10.0);
+        assert_eq!((section.start_s, section.end_s), (0.0, NEW_SECTION_S));
+
+        let section = new_section_at(9.5, 10.0);
+        assert_eq!(
+            (section.start_s, section.end_s),
+            (10.0 - NEW_SECTION_S, 10.0)
+        );
+
+        let short = new_section_at(0.4, 0.5);
+        assert_eq!((short.start_s, short.end_s), (0.0, 0.5));
+
+        let unknown = new_section_at(0.0, 0.0);
+        assert_eq!(unknown.duration_s(), 0.0);
     }
 
     #[test]
