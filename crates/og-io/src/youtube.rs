@@ -703,4 +703,25 @@ mod tests {
         let err = classify_failure("ERROR: Private video. Sign in if you've been granted access");
         assert!(matches!(err, YoutubeError::Failed(_)), "{err:?}");
     }
+
+    #[test]
+    fn install_returns_busy_when_concurrent_install_in_progress() {
+        let was_inflight = INSTALL_IN_FLIGHT.swap(true, Ordering::SeqCst);
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = install(tmp.path(), &cancel).unwrap_err();
+        assert!(matches!(err, YoutubeError::Busy), "{err:?}");
+        INSTALL_IN_FLIGHT.store(was_inflight, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn in_flight_guard_clears_install_flag() {
+        let was_inflight = INSTALL_IN_FLIGHT.swap(true, Ordering::SeqCst);
+        {
+            let _guard = InFlightGuard;
+        }
+        let still_set = INSTALL_IN_FLIGHT.load(Ordering::SeqCst);
+        assert!(!still_set, "{still_set}");
+        INSTALL_IN_FLIGHT.store(was_inflight, Ordering::SeqCst);
+    }
 }
