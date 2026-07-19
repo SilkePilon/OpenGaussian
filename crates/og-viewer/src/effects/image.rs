@@ -202,8 +202,8 @@ pub fn apply(fx: &ImageFx, uv: [f32; 2], rgb: [f32; 3]) -> [f32; 3] {
         let (s, c) = (fx.leak_angle * std::f32::consts::TAU).sin_cos();
         let d = (uv[0] - 0.5) * c + (uv[1] - 0.5) * s + fx.leak_phase.sin() * 0.25;
         let band = (1.0 - (d.abs() / fx.leak_softness.max(1e-3)).min(1.0)).powi(2);
-        for i in 0..3 {
-            out[i] += fx.leak_color[i] * band * fx.leak_amount;
+        for (c, leak) in out.iter_mut().zip(fx.leak_color) {
+            *c += leak * band * fx.leak_amount;
         }
     }
 
@@ -228,8 +228,8 @@ pub fn apply(fx: &ImageFx, uv: [f32; 2], rgb: [f32; 3]) -> [f32; 3] {
     }
 
     if fx.flash_amount > 0.0 {
-        for i in 0..3 {
-            out[i] += (fx.flash_color[i] - out[i]) * fx.flash_amount;
+        for (c, flash) in out.iter_mut().zip(fx.flash_color) {
+            *c += (flash - *c) * fx.flash_amount;
         }
     }
 

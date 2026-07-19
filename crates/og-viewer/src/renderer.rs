@@ -256,10 +256,13 @@ impl Viewer {
                     &self.device,
                     &self.queue,
                     &handle.resource().buffer,
-                    w,
-                    h,
-                    grade,
-                    fx,
+                    BlitUniforms {
+                        img_width: w,
+                        img_height: h,
+                        pad: [0; 2],
+                        grade,
+                        fx,
+                    },
                 ))
             }
             None => None,
@@ -494,18 +497,8 @@ impl SplatBlitPipeline {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         image_buffer: &wgpu::Buffer,
-        w: u32,
-        h: u32,
-        grade: GradeUniform,
-        fx: ImageFxUniform,
+        uniforms: BlitUniforms,
     ) -> wgpu::BindGroup {
-        let uniforms = BlitUniforms {
-            img_width: w,
-            img_height: h,
-            pad: [0; 2],
-            grade,
-            fx,
-        };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("og-viewer splat blit bind group"),
