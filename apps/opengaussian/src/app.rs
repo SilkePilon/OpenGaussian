@@ -22,6 +22,9 @@ mod imp {
     impl ApplicationImpl for App {
         fn startup(&self) {
             self.parent_startup();
+            // Wayland matches a window to its .desktop entry by icon name, so
+            // both have to be the application id.
+            gtk::Window::set_default_icon_name(crate::APP_ID);
             let provider = gtk::CssProvider::new();
             provider.load_from_string(include_str!("style.css"));
             if let Some(display) = gtk::gdk::Display::default() {
@@ -58,7 +61,7 @@ glib::wrapper! {
 impl Default for App {
     fn default() -> Self {
         glib::Object::builder()
-            .property("application-id", "org.opengaussian.OpenGaussian")
+            .property("application-id", crate::APP_ID)
             .build()
     }
 }

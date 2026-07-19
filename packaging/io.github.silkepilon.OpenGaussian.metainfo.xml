@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.silkepilon.OpenGaussian</id>
+
+  <name>OpenGaussian</name>
+  <summary>Turn photos or video into a 3D Gaussian splat</summary>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <developer id="io.github.silkepilon">
+    <name>Silke Pilon</name>
+  </developer>
+
+  <description>
+    <p>
+      OpenGaussian is a Gaussian-splatting studio: capture a scene with an
+      ordinary camera and it reconstructs a 3D Gaussian splat you can inspect,
+      clean up, animate and export. The whole pipeline runs on your own
+      machine, with nothing uploaded anywhere.
+    </p>
+    <p>The workflow is four stages:</p>
+    <ul>
+      <li>Import a folder of photos, or a video — mark the sections worth keeping and blurry frames are dropped automatically.</li>
+      <li>Recover camera poses with a bundled COLMAP build, with live progress and per-phase statistics.</li>
+      <li>Train the splat on the GPU, with a live preview and PSNR/SSIM curves. Any Vulkan-capable GPU works; CUDA is not required.</li>
+      <li>Export to PLY, SPZ, SOG or glTF.</li>
+    </ul>
+    <p>
+      Once a model is trained, the 3D view does the finishing work: camera
+      keyframes interpolated along a spline, effect clips on a timeline
+      (dissolves, distortion, light leaks, glitch), colour grading, and video
+      export to MP4, WebM or a PNG sequence.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.silkepilon.OpenGaussian.desktop</launchable>
+
+  <url type="homepage">https://github.com/silkepilon/OpenGaussian</url>
+  <url type="bugtracker">https://github.com/silkepilon/OpenGaussian/issues</url>
+  <url type="vcs-browser">https://github.com/silkepilon/OpenGaussian</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/silkepilon/OpenGaussian/main/packaging/screenshots/welcome.png</image>
+      <caption>Starting a project</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/silkepilon/OpenGaussian/main/packaging/screenshots/training.png</image>
+      <caption>Training a splat with a live preview</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/silkepilon/OpenGaussian/main/packaging/screenshots/viewer.png</image>
+      <caption>The 3D view with the animation timeline</caption>
+    </screenshot>
+  </screenshots>
+
+  <content_rating type="oars-1.1" />
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#c8d8f0</color>
+    <color type="primary" scheme_preference="dark">#1c3057</color>
+  </branding>
+
+  <releases>
+    <release version="0.1.0" date="2026-07-20">
+      <description>
+        <p>First release: the full local pipeline — import, camera poses, GPU training and export — plus camera animation, timeline effects, colour grading and video export.</p>
+      </description>
+    </release>
+  </releases>
+</component>

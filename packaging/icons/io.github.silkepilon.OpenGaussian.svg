@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3b5e"/>
+      <stop offset="1" stop-color="#101725"/>
+    </linearGradient>
+    <radialGradient id="blob-blue" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#78bdff" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#78bdff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="blob-violet" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#c07bff" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#c07bff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="blob-amber" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffc16b" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#ffc16b" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="blob-teal" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#5be6c8" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#5be6c8" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="rounded">
+      <rect x="8" y="8" width="112" height="112" rx="26"/>
+    </clipPath>
+  </defs>
+
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+
+  <!-- Anisotropic gaussians, the primitive the app reconstructs: each one is a
+       soft ellipse with its own orientation, overlapping into a single shape. -->
+  <g clip-path="url(#rounded)">
+    <ellipse cx="48" cy="52" rx="34" ry="21" fill="url(#blob-blue)" transform="rotate(-24 48 52)"/>
+    <ellipse cx="80" cy="58" rx="30" ry="18" fill="url(#blob-violet)" transform="rotate(28 80 58)"/>
+    <ellipse cx="58" cy="82" rx="32" ry="17" fill="url(#blob-amber)" transform="rotate(-8 58 82)"/>
+    <ellipse cx="86" cy="88" rx="22" ry="13" fill="url(#blob-teal)" transform="rotate(42 86 88)"/>
+    <ellipse cx="40" cy="86" rx="18" ry="11" fill="url(#blob-violet)" transform="rotate(16 40 86)"/>
+
+    <!-- A few splat centres, sharp against the soft field. -->
+    <circle cx="48" cy="52" r="2.6" fill="#ffffff" opacity="0.9"/>
+    <circle cx="80" cy="58" r="2.2" fill="#ffffff" opacity="0.8"/>
+    <circle cx="58" cy="82" r="2.2" fill="#ffffff" opacity="0.75"/>
+    <circle cx="86" cy="88" r="1.8" fill="#ffffff" opacity="0.7"/>
+  </g>
+
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="#ffffff" stroke-opacity="0.12"/>
+</svg>

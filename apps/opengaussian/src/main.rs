@@ -25,6 +25,10 @@ use gtk4 as gtk;
 use libadwaita as adw;
 use std::sync::OnceLock;
 
+/// The reverse-DNS application id. It doubles as the desktop-file and metainfo
+/// basename, so the shell can match a running window to its .desktop entry.
+pub const APP_ID: &str = "io.github.silkepilon.OpenGaussian";
+
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {

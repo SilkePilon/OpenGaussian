@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=OpenGaussian
+GenericName=Gaussian Splatting Studio
+Comment=Turn photos or video into a 3D Gaussian splat
+Exec=opengaussian
+Icon=io.github.silkepilon.OpenGaussian
+Terminal=false
+Type=Application
+Categories=Graphics;3DGraphics;Photography;
+Keywords=3D;Gaussian;Splat;Splatting;Photogrammetry;Reconstruction;NeRF;COLMAP;
+StartupNotify=true
