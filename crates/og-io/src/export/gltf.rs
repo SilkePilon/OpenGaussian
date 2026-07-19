@@ -9,12 +9,29 @@
 //! normalized byte/short variants for rotation, scale and opacity; we do not
 //! use them, on the grounds that a provisional format is the wrong place to
 //! spend correctness risk on size.
+//!
+//! # Coordinate convention
+//!
+//! [`SplatBuffers`] carries data in PLY space, the convention shared by our
+//! PLY, SPZ and SOG writers. GLB targets a different world convention:
+//! splat-transform (the `KHR_gaussian_splatting` reference tooling) defines
+//! `Transform.PLY` as a 180° rotation about Z "used by PLY, splat, KSplat,
+//! SPZ, and SOG", and its GLB writer bakes that data into
+//! `Transform.IDENTITY` space instead. Rather than baking the rotation into
+//! every attribute (which would also demand sign flips on the odd-`m`
+//! spherical-harmonic coefficients), we leave the mesh-local data in PLY
+//! space and put the rotation on the glTF node: the scene graph applies it,
+//! and the world-space result matches the ecosystem convention. This is
+//! deliberate — do not "simplify" the node back to `{ "mesh": 0 }`.
 
 use std::io::Write;
 
 use super::{SplatBuffers, dim_for_degree, sigmoid};
 
 const EXTENSION: &str = "KHR_gaussian_splatting";
+/// 180° about Z in glTF's `[x, y, z, w]` quaternion order:
+/// `(0, 0, sin 90°, cos 90°) = (0, 0, 1, 0)`. See the module docs.
+const PLY_TO_GLTF_ROTATION: [f32; 4] = [0.0, 0.0, 1.0, 0.0];
 const MODE_POINTS: u32 = 0;
 const COMPONENT_FLOAT: u32 = 5126;
 const TARGET_ARRAY_BUFFER: u32 = 34962;
@@ -206,7 +223,9 @@ pub fn write_glb(mut w: impl Write, splats: &SplatBuffers) -> Result<(), GltfErr
         "extensionsRequired": [EXTENSION],
         "scene": 0,
         "scenes": [{ "nodes": [0] }],
-        "nodes": [{ "mesh": 0 }],
+        // Mesh-local data is PLY space; the node rotates it into glTF's
+        // world convention. See the module docs before touching this.
+        "nodes": [{ "mesh": 0, "rotation": PLY_TO_GLTF_ROTATION }],
         "meshes": [{
             "primitives": [{
                 "attributes": attributes,

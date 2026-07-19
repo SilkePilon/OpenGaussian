@@ -82,6 +82,63 @@ fn declares_the_extension_as_required() {
     assert!(required.contains(&"KHR_gaussian_splatting"));
 }
 
+/// The scene node must carry the PLY -> glTF coordinate rotation.
+///
+/// [`SplatBuffers`] is PLY-space data; glTF's reference tooling
+/// (splat-transform) bakes such data into identity space before writing GLB
+/// and emits a bare `{ "mesh": 0 }` node. We keep the mesh-local data in PLY
+/// space and put the 180-degree rotation about Z on the node instead, so the
+/// world-space result matches. Dropping the rotation would silently ship a
+/// scene that is upside-down relative to every other viewer, with nothing
+/// else in the file to hint at it — hence this test.
+#[test]
+fn node_carries_the_ply_to_gltf_rotation() {
+    let (json, _) = split_glb(&write_to_vec(&sample_splats(0)));
+    let nodes = json["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes.len(), 1, "one node holds the whole splat mesh");
+    assert_eq!(nodes[0]["mesh"], 0);
+
+    let rotation: Vec<f64> = nodes[0]["rotation"]
+        .as_array()
+        .expect("node must have a rotation")
+        .iter()
+        .map(|v| v.as_f64().expect("float"))
+        .collect();
+    // glTF quaternions are [x, y, z, w]. 180 degrees about Z is
+    // (0, 0, sin 90, cos 90) = (0, 0, 1, 0).
+    assert_eq!(rotation, vec![0.0, 0.0, 1.0, 0.0], "180 degrees about Z");
+
+    // Spell the rotation out as a matrix so the test fails on a quaternion
+    // that is merely unit-length rather than the one we mean: R * (x, y, z)
+    // must be (-x, -y, z).
+    let (x, y, z, w) = (
+        rotation[0] as f32,
+        rotation[1] as f32,
+        rotation[2] as f32,
+        rotation[3] as f32,
+    );
+    let v = [1.0f32, 2.0, 3.0];
+    // q * v * q^-1 for a unit quaternion.
+    let t = [
+        2.0 * (y * v[2] - z * v[1]),
+        2.0 * (z * v[0] - x * v[2]),
+        2.0 * (x * v[1] - y * v[0]),
+    ];
+    let rotated = [
+        v[0] + w * t[0] + (y * t[2] - z * t[1]),
+        v[1] + w * t[1] + (z * t[0] - x * t[2]),
+        v[2] + w * t[2] + (x * t[1] - y * t[0]),
+    ];
+    for (got, want) in rotated.iter().zip([-1.0f32, -2.0, 3.0]) {
+        assert!(
+            (got - want).abs() < 1e-6,
+            "rotation maps (1, 2, 3) to {rotated:?}, expected (-1, -2, 3)"
+        );
+    }
+
+    assert_eq!(json["scenes"][0]["nodes"][0], 0, "the scene uses that node");
+}
+
 #[test]
 fn primitive_is_points_with_required_attributes() {
     let (json, _) = split_glb(&write_to_vec(&sample_splats(0)));
