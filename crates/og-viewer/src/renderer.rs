@@ -3,6 +3,9 @@ use brush_render::camera::Camera;
 use brush_render::{Splats, TextureMode, burn_glue::resolve_to_cube_float, render_splats};
 use glam::{Mat4, UVec2, Vec3};
 
+use crate::effects::Active;
+use crate::effects::image::{ImageFx, ImageFxUniform};
+use crate::effects::splat::{SplatContext, apply_splat_effects};
 use crate::grade::{Grade, GradeUniform};
 use crate::overlay::{FrustumLines, OverlayPipeline, PointVertex};
 
@@ -21,6 +24,10 @@ pub struct SceneInput<'a> {
     pub lines: &'a [PointVertex],
     pub show_overlay: bool,
     pub grade: Grade,
+    /// Effects running at this moment, in lane order.
+    pub effects: &'a [Active],
+    /// Where the scene sits, so effects can size themselves to it.
+    pub splat_context: SplatContext,
 }
 
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -181,6 +188,8 @@ impl Viewer {
                 lines: &[],
                 show_overlay: true,
                 grade: Grade::default(),
+                effects: &[],
+                splat_context: SplatContext::default(),
             },
             cam,
             w,
@@ -198,7 +207,11 @@ impl Viewer {
     ) -> anyhow::Result<RgbaFrame> {
         anyhow::ensure!(w > 0 && h > 0, "render size {w}x{h} must be non-zero");
 
-        let splat_img = match scene.splats {
+        let bent = scene
+            .splats
+            .map(|s| apply_splat_effects(s, scene.effects, scene.splat_context));
+
+        let splat_img = match bent.as_ref() {
             Some(splats) => Some(
                 render_splats(
                     splats.clone(),
@@ -214,6 +227,7 @@ impl Viewer {
             None => None,
         };
         let grade = scene.grade.uniform();
+        let fx = ImageFx::from_active(scene.effects).uniform();
 
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("og-viewer target"),
@@ -245,6 +259,7 @@ impl Viewer {
                     w,
                     h,
                     grade,
+                    fx,
                 ))
             }
             None => None,
@@ -391,6 +406,7 @@ struct BlitUniforms {
     img_height: u32,
     pad: [u32; 2],
     grade: GradeUniform,
+    fx: ImageFxUniform,
 }
 
 struct SplatBlitPipeline {
@@ -481,12 +497,14 @@ impl SplatBlitPipeline {
         w: u32,
         h: u32,
         grade: GradeUniform,
+        fx: ImageFxUniform,
     ) -> wgpu::BindGroup {
         let uniforms = BlitUniforms {
             img_width: w,
             img_height: h,
             pad: [0; 2],
             grade,
+            fx,
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
         device.create_bind_group(&wgpu::BindGroupDescriptor {

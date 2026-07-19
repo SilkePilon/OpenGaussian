@@ -6078,6 +6078,7 @@ dependencies = [
  "flate2",
  "gstreamer",
  "gstreamer-app",
+ "gstreamer-video",
  "image",
  "rayon",
  "serde",
@@ -6131,6 +6132,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "brush-render",
+ "burn",
  "burn-wgpu",
  "bytemuck",
  "colmap-reader",

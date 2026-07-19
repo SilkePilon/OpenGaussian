@@ -8,6 +8,13 @@ struct Uniforms {
     white_balance: vec4<f32>,
     background: vec4<f32>,
     params: vec4<f32>,
+    // Image effects, matching ImageFxUniform field for field.
+    flash: vec4<f32>,        // flash colour rgb, amount in w
+    leak: vec4<f32>,         // leak colour rgb, amount in w
+    leak_params: vec4<f32>,  // angle, softness, drift phase, grain amount
+    vignette: vec4<f32>,     // amount, radius, softness, grain size
+    glitch: vec4<f32>,       // split offset px, split angle, block size px, block jitter
+    glitch2: vec4<f32>,      // block chance, time seconds, unused, unused
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -15,6 +22,7 @@ struct Uniforms {
 
 const LUMA_709 = vec3<f32>(0.2126, 0.7152, 0.0722);
 const CONTRAST_PIVOT: f32 = 0.18;
+const TAU: f32 = 6.2831853;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -36,21 +44,60 @@ fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn hash2(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.545);
+}
+
+/// Reads one texel, clamping to the edge so a warped coordinate cannot fall off
+/// the image.
+fn fetch(px: vec2<i32>) -> vec4<f32> {
+    let x = u32(clamp(px.x, 0, i32(uniforms.img_width) - 1));
+    let y = u32(clamp(px.y, 0, i32(uniforms.img_height) - 1));
+    let base = (y * uniforms.img_width + x) * 4u;
+    return vec4<f32>(
+        image_data[base],
+        image_data[base + 1u],
+        image_data[base + 2u],
+        image_data[base + 3u],
+    );
+}
+
+fn unpremultiply(texel: vec4<f32>) -> vec3<f32> {
+    return select(vec3<f32>(0.0), texel.rgb / max(texel.a, 1e-6), texel.a > 1e-6);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let pixel_x = u32(in.uv.x * f32(uniforms.img_width));
-    let pixel_y = u32(in.uv.y * f32(uniforms.img_height));
+    let size = vec2<f32>(f32(uniforms.img_width), f32(uniforms.img_height));
+    var px = vec2<i32>(in.uv * size);
 
-    if (pixel_x >= uniforms.img_width || pixel_y >= uniforms.img_height) {
+    if (px.x < 0 || px.y < 0 || px.x >= i32(uniforms.img_width) || px.y >= i32(uniforms.img_height)) {
         return uniforms.background;
     }
 
-    let base = (pixel_y * uniforms.img_width + pixel_x) * 4u;
-    let alpha = image_data[base + 3u];
-    let premultiplied = vec3<f32>(image_data[base], image_data[base + 1u], image_data[base + 2u]);
+    // 1. block glitch — whole rows of blocks tear sideways
+    let block = max(uniforms.glitch.z, 1.0);
+    let row = floor(f32(px.y) / block);
+    let beat = floor(uniforms.glitch2.y * 12.0);
+    if (uniforms.glitch2.x > 0.0 && hash2(vec2<f32>(row, beat)) < uniforms.glitch2.x) {
+        let shift = (hash2(vec2<f32>(beat, row)) - 0.5) * uniforms.glitch.w * size.x;
+        px.x = px.x + i32(shift);
+    }
 
-    var rgb = select(vec3<f32>(0.0), premultiplied / max(alpha, 1e-6), alpha > 1e-6);
+    // 2. rgb split — the channels are read from either side of the pixel
+    let angle = uniforms.glitch.y * TAU;
+    let offset = uniforms.glitch.x * vec2<f32>(cos(angle), sin(angle));
+    let center = fetch(px);
+    let plus = fetch(px + vec2<i32>(offset));
+    let minus = fetch(px - vec2<i32>(offset));
+    let alpha = center.a;
+    var rgb = vec3<f32>(
+        unpremultiply(plus).r,
+        unpremultiply(center).g,
+        unpremultiply(minus).b,
+    );
 
+    // grading, unchanged
     rgb = rgb * uniforms.params.x;
     rgb = rgb * uniforms.white_balance.xyz;
     rgb = rgb + uniforms.lift.xyz * (vec3<f32>(1.0) - rgb);
@@ -64,6 +111,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (uniforms.params.w > 0.5) {
         rgb = aces(rgb);
     }
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // 3. light leak
+    if (uniforms.leak.w > 0.0) {
+        let a = uniforms.leak_params.x * TAU;
+        let d = (in.uv.x - 0.5) * cos(a) + (in.uv.y - 0.5) * sin(a) + sin(uniforms.leak_params.z) * 0.25;
+        let band = pow(1.0 - min(abs(d) / max(uniforms.leak_params.y, 1e-3), 1.0), 2.0);
+        rgb = rgb + uniforms.leak.rgb * band * uniforms.leak.w;
+    }
+
+    // 4. vignette
+    if (uniforms.vignette.x > 0.0) {
+        let d = length(in.uv - vec2<f32>(0.5)) * 1.4142136;
+        let t = clamp((d - max(uniforms.vignette.y, 1e-3)) / max(uniforms.vignette.z, 1e-3), 0.0, 1.0);
+        rgb = rgb * (1.0 - t * t * uniforms.vignette.x);
+    }
+
+    // 5. grain
+    if (uniforms.leak_params.w > 0.0) {
+        let scale = max(uniforms.vignette.w, 1e-3);
+        let n = hash2(in.uv / scale) - 0.5;
+        rgb = rgb + n * uniforms.leak_params.w * 0.5;
+    }
+
+    // 6. flash
+    rgb = mix(rgb, uniforms.flash.rgb, uniforms.flash.w);
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
     let inv = 1.0 - alpha;

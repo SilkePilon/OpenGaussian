@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 brush-render = { workspace = true }
+burn = { workspace = true }
 burn-wgpu = { workspace = true }
 bytemuck = { workspace = true }
 colmap-reader = { workspace = true }
