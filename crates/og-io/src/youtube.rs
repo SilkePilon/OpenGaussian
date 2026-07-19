@@ -18,8 +18,29 @@ pub enum YoutubeError {
     Verify(String),
     #[error("cancelled")]
     Cancelled,
+    #[error("another yt-dlp installation is already running")]
+    Busy,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+}
+
+const SPAWN_ATTEMPTS: u32 = 10;
+const SPAWN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+fn spawn_retrying<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 1;
+    loop {
+        match attempt() {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && tries < SPAWN_ATTEMPTS =>
+            {
+                tries += 1;
+                std::thread::sleep(SPAWN_RETRY_DELAY);
+            }
+            other => return other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,7 +93,21 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+static INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        INSTALL_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
 pub fn install(dest_dir: &Path, cancel: &AtomicBool) -> Result<PathBuf, YoutubeError> {
+    if INSTALL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return Err(YoutubeError::Busy);
+    }
+    let _guard = InFlightGuard;
     let arch = std::env::consts::ARCH;
     let url = binary_url(arch)
         .ok_or_else(|| YoutubeError::Download(format!("unsupported architecture {arch}")))?;
@@ -108,7 +143,7 @@ pub fn install(dest_dir: &Path, cancel: &AtomicBool) -> Result<PathBuf, YoutubeE
 }
 
 fn verify_binary(bin: &Path) -> Result<String, YoutubeError> {
-    let output = Command::new(bin).arg("--version").output().map_err(|e| {
+    let output = spawn_retrying(|| Command::new(bin).arg("--version").output()).map_err(|e| {
         YoutubeError::Verify(format!("{} could not be executed: {e}", bin.display()))
     })?;
     if !output.status.success() {
@@ -142,7 +177,7 @@ fn make_executable(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn update(bin: &Path) -> Result<String, YoutubeError> {
-    let output = Command::new(bin).arg("-U").output()?;
+    let output = spawn_retrying(|| Command::new(bin).arg("-U").output())?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if output.status.success() {
         Ok(text)
@@ -154,9 +189,11 @@ pub fn update(bin: &Path) -> Result<String, YoutubeError> {
 }
 
 pub fn probe(bin: &Path, url: &str) -> Result<VideoInfo, YoutubeError> {
-    let output = Command::new(bin)
-        .args(["--dump-json", "--no-playlist", "--no-warnings", url])
-        .output()?;
+    let output = spawn_retrying(|| {
+        Command::new(bin)
+            .args(["--dump-json", "--no-playlist", "--no-warnings", url])
+            .output()
+    })?;
     if !output.status.success() {
         return Err(classify_failure(&last_line(&String::from_utf8_lossy(
             &output.stderr,
@@ -246,10 +283,23 @@ pub fn download(
     std::fs::create_dir_all(dest_dir)?;
     let staging = dest_dir.join(staging_name());
     std::fs::create_dir(&staging)?;
-    let outcome = run_download(bin, url, &staging, cancel, progress)
-        .and_then(|()| promote(&staging, dest_dir));
-    let _ = std::fs::remove_dir_all(&staging);
-    outcome
+    let staging = StagingGuard(staging);
+    run_download(bin, url, staging.path(), cancel, progress)
+        .and_then(|()| promote(staging.path(), dest_dir))
+}
+
+struct StagingGuard(PathBuf);
+
+impl StagingGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -270,11 +320,13 @@ fn run_download(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<(), YoutubeError> {
-    let mut child = Command::new(bin)
-        .args(download_args(url, staging))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = spawn_retrying(|| {
+        Command::new(bin)
+            .args(download_args(url, staging))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    })?;
 
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
@@ -526,7 +578,10 @@ mod tests {
         let bin = fake_ytdlp(tmp.path(), "yt-dlp", "exit 0\n");
         let cancel = AtomicBool::new(false);
         let err = download(&bin, "u", &dest, &cancel, &mut |_| {}).unwrap_err();
-        assert!(matches!(&err, YoutubeError::Failed(m) if m.contains("no output file")));
+        assert!(
+            matches!(&err, YoutubeError::Failed(m) if m.contains("no output file")),
+            "{err:?}"
+        );
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
     }
 
@@ -621,9 +676,10 @@ mod tests {
         let mut perms = std::fs::metadata(&page).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&page, perms).unwrap();
+        let got = verify_binary(&page);
         assert!(
-            matches!(verify_binary(&page), Err(YoutubeError::Verify(_))),
-            "an HTML page must not pass as a yt-dlp binary"
+            matches!(got, Err(YoutubeError::Verify(_))),
+            "an HTML page must not pass as a yt-dlp binary; got {got:?}"
         );
     }
 
@@ -631,16 +687,13 @@ mod tests {
     fn verify_binary_rejects_a_non_zero_exit_and_junk_output() {
         let tmp = tempfile::tempdir().unwrap();
         let broken = fake_ytdlp(tmp.path(), "broken", "echo 'boom' >&2\nexit 127\n");
-        assert!(matches!(
-            verify_binary(&broken),
-            Err(YoutubeError::Verify(_))
-        ));
+        let got = verify_binary(&broken);
+        assert!(matches!(got, Err(YoutubeError::Verify(_))), "{got:?}");
         let chatty = fake_ytdlp(tmp.path(), "chatty", "echo '<!DOCTYPE html>'\nexit 0\n");
-        assert!(matches!(
-            verify_binary(&chatty),
-            Err(YoutubeError::Verify(_))
-        ));
-        assert!(verify_binary(&tmp.path().join("absent")).is_err());
+        let got = verify_binary(&chatty);
+        assert!(matches!(got, Err(YoutubeError::Verify(_))), "{got:?}");
+        let got = verify_binary(&tmp.path().join("absent"));
+        assert!(got.is_err(), "{got:?}");
     }
 
     #[test]
