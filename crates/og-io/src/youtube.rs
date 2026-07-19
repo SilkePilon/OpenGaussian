@@ -1,7 +1,8 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Debug, thiserror::Error)]
 pub enum YoutubeError {
@@ -13,6 +14,8 @@ pub enum YoutubeError {
     Failed(String),
     #[error("yt-dlp is out of date: {0}")]
     Stale(String),
+    #[error("the downloaded yt-dlp failed verification: {0}")]
+    Verify(String),
     #[error("cancelled")]
     Cancelled,
     #[error("io: {0}")]
@@ -97,7 +100,38 @@ pub fn install(dest_dir: &Path, cancel: &AtomicBool) -> Result<PathBuf, YoutubeE
     make_executable(&tmp)?;
     let final_path = dest_dir.join("yt-dlp");
     std::fs::rename(&tmp, &final_path)?;
+    if let Err(err) = verify_binary(&final_path) {
+        let _ = std::fs::remove_file(&final_path);
+        return Err(err);
+    }
     Ok(final_path)
+}
+
+fn verify_binary(bin: &Path) -> Result<String, YoutubeError> {
+    let output = Command::new(bin).arg("--version").output().map_err(|e| {
+        YoutubeError::Verify(format!("{} could not be executed: {e}", bin.display()))
+    })?;
+    if !output.status.success() {
+        return Err(YoutubeError::Verify(last_line(&String::from_utf8_lossy(
+            &output.stderr,
+        ))));
+    }
+    let version = last_line(&String::from_utf8_lossy(&output.stdout));
+    if !is_plausible_version(&version) {
+        return Err(YoutubeError::Verify(format!(
+            "--version printed {version:?} instead of a yt-dlp version"
+        )));
+    }
+    Ok(version)
+}
+
+fn is_plausible_version(text: &str) -> bool {
+    let text = text.trim();
+    text.len() <= 64
+        && text.starts_with(|c: char| c.is_ascii_digit())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_graphic() || c == ' ' || c == '\t')
 }
 
 fn make_executable(path: &Path) -> std::io::Result<()> {
@@ -210,64 +244,126 @@ pub fn download(
     progress: &mut dyn FnMut(Progress),
 ) -> Result<PathBuf, YoutubeError> {
     std::fs::create_dir_all(dest_dir)?;
-    let before = listing(dest_dir);
+    let staging = dest_dir.join(staging_name());
+    std::fs::create_dir(&staging)?;
+    let outcome = run_download(bin, url, &staging, cancel, progress)
+        .and_then(|()| promote(&staging, dest_dir));
+    let _ = std::fs::remove_dir_all(&staging);
+    outcome
+}
 
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn staging_name() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".og-ytdlp-{}-{nanos}-{seq}", std::process::id())
+}
+
+fn run_download(
+    bin: &Path,
+    url: &str,
+    staging: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(), YoutubeError> {
     let mut child = Command::new(bin)
-        .args(download_args(url, dest_dir))
+        .args(download_args(url, staging))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    let stderr = child.stderr.take().expect("piped stderr");
-    let stderr_thread = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = BufReader::new(stderr).read_to_string(&mut text);
-        text
-    });
-
     let stdout = child.stdout.take().expect("piped stdout");
-    let reader = BufReader::new(stdout);
-    for line in reader.lines() {
-        let line = line?;
-        if let Some(p) = parse_progress(&line) {
+    let stderr = child.stderr.take().expect("piped stderr");
+    let child = Mutex::new(child);
+    let done = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Ok(mut child) = child.lock() {
+                        let _ = child.kill();
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+
+        let stderr_thread = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = BufReader::new(stderr).read_to_string(&mut text);
+            text
+        });
+
+        let pumped = pump_progress(stdout, cancel, progress);
+        let result = match pumped {
+            Err(err) => {
+                if let Ok(mut child) = child.lock() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = stderr_thread.join();
+                Err(err)
+            }
+            Ok(()) => {
+                let stderr_text = stderr_thread.join().unwrap_or_default();
+                match child.lock().expect("child lock").wait() {
+                    Err(err) => Err(YoutubeError::Io(err)),
+                    Ok(_) if cancel.load(Ordering::Relaxed) => Err(YoutubeError::Cancelled),
+                    Ok(status) if status.success() => Ok(()),
+                    Ok(_) => Err(classify_failure(&last_line(&stderr_text))),
+                }
+            }
+        };
+        done.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
+fn pump_progress(
+    stdout: std::process::ChildStdout,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(), YoutubeError> {
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if let Some(p) = parse_progress(line.trim_end_matches(['\r', '\n'])) {
             progress(p);
         }
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            clean_new_files(dest_dir, &before);
             return Err(YoutubeError::Cancelled);
         }
     }
+}
 
-    let stderr_text = stderr_thread.join().unwrap_or_default();
-    let status = child.wait()?;
-    if !status.success() {
-        clean_new_files(dest_dir, &before);
-        return Err(classify_failure(&last_line(&stderr_text)));
-    }
-
-    listing(dest_dir)
+fn promote(staging: &Path, dest_dir: &Path) -> Result<PathBuf, YoutubeError> {
+    let mut produced: Vec<PathBuf> = std::fs::read_dir(staging)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_none_or(|e| e != "part"))
+        .collect();
+    produced.sort();
+    let source = produced
         .into_iter()
-        .find(|p| !before.contains(p) && p.extension().is_some_and(|e| e != "part"))
-        .ok_or_else(|| YoutubeError::Failed("yt-dlp wrote no output file".into()))
-}
-
-fn listing(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    paths
-}
-
-fn clean_new_files(dir: &Path, before: &[PathBuf]) {
-    for path in listing(dir) {
-        if !before.contains(&path) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+        .next()
+        .ok_or_else(|| YoutubeError::Failed("yt-dlp wrote no output file".into()))?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| YoutubeError::Failed("yt-dlp wrote an unnamed output file".into()))?;
+    let final_path = dest_dir.join(name);
+    std::fs::rename(&source, &final_path)?;
+    Ok(final_path)
 }
 
 #[cfg(test)]
@@ -329,6 +425,222 @@ mod tests {
     fn parse_info_tolerates_a_live_stream_without_duration() {
         let info = parse_info(r#"{"id":"live1","title":"Live"}"#).expect("info");
         assert_eq!(info.duration_s, 0.0);
+    }
+
+    fn fake_ytdlp(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    fn ytdlp_script(body: &str) -> String {
+        format!(
+            "out=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = -o ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\ndir=$(dirname \"$out\")\n{body}"
+        )
+    }
+
+    #[test]
+    fn download_moves_the_produced_file_out_of_its_staging_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let bin = fake_ytdlp(
+            tmp.path(),
+            "yt-dlp",
+            &ytdlp_script(
+                "echo 'dl: 50.0%:00:10'\necho 'dl:100.0%:NA'\nprintf video > \"$dir/clip.mp4\"\nexit 0\n",
+            ),
+        );
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let path = download(&bin, "https://youtu.be/clip", &dest, &cancel, &mut |p| {
+            seen.push(p.percent)
+        })
+        .expect("download");
+        assert_eq!(path, dest.join("clip.mp4"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"video");
+        assert_eq!(seen, vec![50.0, 100.0]);
+        let leftovers: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+    }
+
+    #[test]
+    fn download_overwrites_an_existing_output_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("clip.mp4"), b"stale").unwrap();
+        let bin = fake_ytdlp(
+            tmp.path(),
+            "yt-dlp",
+            &ytdlp_script("printf fresh > \"$dir/clip.mp4\"\nexit 0\n"),
+        );
+        let cancel = AtomicBool::new(false);
+        let path = download(&bin, "u", &dest, &cancel, &mut |_| {}).expect("download");
+        assert_eq!(path, dest.join("clip.mp4"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn download_keeps_concurrent_calls_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let good = fake_ytdlp(
+            tmp.path(),
+            "good",
+            &ytdlp_script("sleep 1\nprintf ok > \"$dir/good.mp4\"\nexit 0\n"),
+        );
+        let bad = fake_ytdlp(
+            tmp.path(),
+            "bad",
+            "sleep 2\necho 'ERROR: Video unavailable' >&2\nexit 1\n",
+        );
+        let dest_a = dest.clone();
+        let winner = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            download(&good, "u", &dest_a, &cancel, &mut |_| {})
+        });
+        let cancel = AtomicBool::new(false);
+        let loser = download(&bad, "u", &dest, &cancel, &mut |_| {});
+        assert!(matches!(loser, Err(YoutubeError::Failed(_))), "{loser:?}");
+        let produced = winner.join().unwrap().expect("good download");
+        assert_eq!(produced, dest.join("good.mp4"));
+        assert!(
+            produced.exists(),
+            "the failing call deleted the other output"
+        );
+    }
+
+    #[test]
+    fn download_reports_a_missing_output_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let bin = fake_ytdlp(tmp.path(), "yt-dlp", "exit 0\n");
+        let cancel = AtomicBool::new(false);
+        let err = download(&bin, "u", &dest, &cancel, &mut |_| {}).unwrap_err();
+        assert!(matches!(&err, YoutubeError::Failed(m) if m.contains("no output file")));
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn download_accepts_an_extensionless_output_and_ignores_part_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let bin = fake_ytdlp(
+            tmp.path(),
+            "yt-dlp",
+            &ytdlp_script("printf p > \"$dir/zz.part\"\nprintf v > \"$dir/clip\"\nexit 0\n"),
+        );
+        let cancel = AtomicBool::new(false);
+        let path = download(&bin, "u", &dest, &cancel, &mut |_| {}).expect("download");
+        assert_eq!(path, dest.join("clip"));
+    }
+
+    #[test]
+    fn download_cleans_up_after_a_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let bin = fake_ytdlp(
+            tmp.path(),
+            "yt-dlp",
+            &ytdlp_script(
+                "printf junk > \"$dir/half.mp4.part\"\necho 'ERROR: unable to extract player response' >&2\nexit 1\n",
+            ),
+        );
+        let cancel = AtomicBool::new(false);
+        let err = download(&bin, "u", &dest, &cancel, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, YoutubeError::Stale(_)), "{err:?}");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn download_survives_non_utf8_stdout_without_leaking_the_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let bin = fake_ytdlp(
+            tmp.path(),
+            "yt-dlp",
+            &ytdlp_script(
+                "printf 'dl: 10.0%%:NA\\n'\nprintf '\\377\\376bad\\n'\nprintf 'dl:100.0%%:NA\\n'\nprintf v > \"$dir/clip.mp4\"\nexit 0\n",
+            ),
+        );
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let path =
+            download(&bin, "u", &dest, &cancel, &mut |p| seen.push(p.percent)).expect("download");
+        assert_eq!(path, dest.join("clip.mp4"));
+        assert_eq!(seen, vec![10.0, 100.0]);
+    }
+
+    #[test]
+    fn a_stalled_download_still_honours_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let bin = fake_ytdlp(
+            tmp.path(),
+            "yt-dlp",
+            &ytdlp_script("echo 'dl:  1.0%:NA'\nexec sleep 30\n"),
+        );
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let err = download(&bin, "u", &dest, &cancel, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, YoutubeError::Cancelled), "{err:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "cancel waited for the stalled child"
+        );
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn verify_binary_accepts_a_yt_dlp_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_ytdlp(tmp.path(), "yt-dlp", "echo 2025.06.30\nexit 0\n");
+        assert_eq!(verify_binary(&bin).unwrap(), "2025.06.30");
+    }
+
+    #[test]
+    fn verify_binary_rejects_an_html_interstitial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let page = tmp.path().join("yt-dlp");
+        std::fs::write(&page, "<html><body>Not Found</body></html>").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&page).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&page, perms).unwrap();
+        assert!(
+            matches!(verify_binary(&page), Err(YoutubeError::Verify(_))),
+            "an HTML page must not pass as a yt-dlp binary"
+        );
+    }
+
+    #[test]
+    fn verify_binary_rejects_a_non_zero_exit_and_junk_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = fake_ytdlp(tmp.path(), "broken", "echo 'boom' >&2\nexit 127\n");
+        assert!(matches!(
+            verify_binary(&broken),
+            Err(YoutubeError::Verify(_))
+        ));
+        let chatty = fake_ytdlp(tmp.path(), "chatty", "echo '<!DOCTYPE html>'\nexit 0\n");
+        assert!(matches!(
+            verify_binary(&chatty),
+            Err(YoutubeError::Verify(_))
+        ));
+        assert!(verify_binary(&tmp.path().join("absent")).is_err());
     }
 
     #[test]
