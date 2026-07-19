@@ -81,11 +81,24 @@ order:
 Case 3 needs a new function in og-train:
 
 ```rust
-pub async fn read_splats_from_checkpoint(path: &Path)
-    -> anyhow::Result<og_io::export::SplatBuffers>
+pub async fn read_splats_from_checkpoint(
+    path: &Path,
+    device: &burn::tensor::Device,
+) -> anyhow::Result<RawSplats>
 ```
 
-implemented over `brush_serde::stream_splat_from_ply`.
+implemented as `brush_serde::load_splat_from_ply` → `SplatData::into_splats`
+→ the existing `read_splats`. `SplatData` does expose CPU-side vectors, so a
+device-free conversion looks tempting, but its `sh_coeffs` and quaternion
+component ordering are brush-internal and would have to be re-derived by
+hand. Routing through `into_splats` and the existing readback guarantees the
+checkpoint path produces byte-identical `RawSplats` to the live path, which
+is the property that actually matters here.
+
+The device comes from `viewport().burn_device()`, captured on the GTK thread
+before the export task spawns — the same pattern `Window::debug_open_ply`
+already uses. If the viewer has not finished starting, export reports
+"Viewer is still starting up" rather than failing obscurely.
 
 PLY export keeps its fast path: when the source is a checkpoint and no edits
 are pending, it still copies the file rather than decoding and re-encoding.
@@ -249,8 +262,9 @@ success.
 - **Checkpoint source.** A project with a checkpoint on disk and no live
   session can reach all four formats — the regression test for the gate this
   design removes.
-- **Empty and degenerate input.** Zero splats, and a single splat, encode
-  without panicking.
+- **Empty and degenerate input.** A single splat encodes cleanly. Zero splats
+  returns an error rather than panicking or writing an unloadable file —
+  SOG's textures would be zero-sized and glTF forbids empty accessors.
 
 Tests live in `crates/og-io/tests/`, matching the existing `video_extract.rs`
 convention.
