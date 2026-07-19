@@ -268,7 +268,7 @@ where
         let track = track.clone();
         let playbin = playbin.clone();
         let play_btn = play_btn.clone();
-        let refresh = refresh.clone();
+        let slot = slot.clone();
         move |gesture, x, _| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
             pause(&playbin, &play_btn);
@@ -288,14 +288,14 @@ where
                     seek(&playbin, t);
                 }
             }
-            refresh();
+            call_refresh(&slot);
         }
     });
     drag.connect_drag_update({
         let state = state.clone();
         let track = track.clone();
         let playbin = playbin.clone();
-        let refresh = refresh.clone();
+        let slot = slot.clone();
         move |gesture, ox, _| {
             let Some((start_x, _)) = gesture.start_point() else {
                 return;
@@ -313,15 +313,15 @@ where
                     seek(&playbin, t);
                 }
             }
-            refresh();
+            call_refresh(&slot);
         }
     });
     drag.connect_drag_end({
         let state = state.clone();
-        let refresh = refresh.clone();
+        let slot = slot.clone();
         move |_, _, _| {
             state.drag.set(None);
-            refresh();
+            call_refresh(&slot);
         }
     });
     track.add_controller(drag);
@@ -345,49 +345,58 @@ where
 
     set_in.connect_clicked({
         let state = state.clone();
-        let refresh = refresh.clone();
+        let slot = slot.clone();
         move |_| {
             state.pending_in.set(Some(state.playhead_s.get()));
-            refresh();
+            call_refresh(&slot);
         }
     });
     set_out.connect_clicked({
         let state = state.clone();
-        let refresh = refresh.clone();
+        let slot = slot.clone();
         move |_| {
             if let Some(start) = state.pending_in.take() {
                 let end = state.playhead_s.get();
                 state.take_whole_clip();
                 state.sections.borrow_mut().insert(Section::new(start, end));
             }
-            refresh();
+            call_refresh(&slot);
         }
     });
     add_section.connect_clicked({
         let state = state.clone();
-        let refresh = refresh.clone();
+        let slot = slot.clone();
         move |_| {
             let section = new_section_at(state.playhead_s.get(), state.duration_s.get());
             state.take_whole_clip();
             state.sections.borrow_mut().insert(section);
-            refresh();
+            call_refresh(&slot);
         }
     });
 
     let tick = {
         let state = state.clone();
         let playbin = playbin.clone();
+        let play_btn = play_btn.clone();
         let refresh = refresh.clone();
         let bus = playbin.bus();
         let win = win.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
             if let Some(bus) = bus.as_ref() {
                 while let Some(msg) = bus.pop() {
-                    if msg.type_() == gst::MessageType::Error && !state.error_shown.replace(true) {
-                        win.show_toast(&format!(
-                            "Could not play this video: {}",
-                            bus_error_text(&msg)
-                        ));
+                    match msg.view() {
+                        gst::MessageView::Error(_) if !state.error_shown.replace(true) => {
+                            win.show_toast(&format!(
+                                "Could not play this video: {}",
+                                bus_error_text(&msg)
+                            ));
+                        }
+                        gst::MessageView::Eos(_) => {
+                            pause(&playbin, &play_btn);
+                            state.playhead_s.set(0.0);
+                            seek(&playbin, 0.0);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -422,12 +431,17 @@ where
         move |_| window.close()
     ));
 
-    extract_btn.connect_clicked({
-        let state = state.clone();
-        let every_nth = every_nth.clone();
-        let sharpest = sharpest.clone();
-        let window = window.clone();
-        let video = video.clone();
+    extract_btn.connect_clicked(clone!(
+        #[weak]
+        window,
+        #[strong]
+        state,
+        #[strong]
+        every_nth,
+        #[strong]
+        sharpest,
+        #[strong]
+        video,
         move |_| {
             let n = (every_nth.value() as u32).max(1);
             let opts = ExtractOptions {
@@ -441,7 +455,7 @@ where
             window.close();
             on_extract(video.clone(), opts);
         }
-    });
+    ));
 
     window.connect_close_request(move |_| {
         let _ = playbin.set_state(gst::State::Null);
@@ -458,7 +472,7 @@ where
     if std::env::var_os("OPENGAUSSIAN_AUTORUN_VIDEO_PICKER").is_some() {
         let state = state.clone();
         let extract_btn = extract_btn.clone();
-        let refresh = refresh.clone();
+        let slot = slot.clone();
         glib::timeout_add_seconds_local_once(3, move || {
             let duration = state.duration_s.get();
             let mut sections = SectionList::new();
@@ -466,7 +480,7 @@ where
             sections.insert(Section::new(duration * 0.6, duration * 0.8));
             state.whole_clip.set(false);
             *state.sections.borrow_mut() = sections;
-            refresh();
+            call_refresh(&slot);
             extract_btn.emit_clicked();
         });
     }
