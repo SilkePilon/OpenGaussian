@@ -4,6 +4,7 @@ pub mod export;
 pub mod images;
 pub mod sharpness;
 pub mod video;
+pub mod youtube;
 
 pub use export::spz;
 
