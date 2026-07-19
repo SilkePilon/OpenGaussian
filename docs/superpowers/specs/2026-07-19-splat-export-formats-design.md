@@ -135,12 +135,16 @@ Splats are sorted by 21-bit-per-axis Morton code computed over positions
 normalized into the scene bounding box. This is what makes the format
 "GPU-ready" — a reader can upload without reordering.
 
-Textures are `width = ceil(sqrt(count))`, `height = ceil(count / width)`.
-Pixels past `count` replicate the last splat.
+Textures are `width = ceil(sqrt(count) / 4) * 4`,
+`height = ceil(count / width / 4) * 4` — near-square with both dimensions
+rounded up to a multiple of 4. Pixels past `count` replicate the last splat.
 
-The exact width rule is the one detail not pinned down by the prose spec.
-Implementation verifies it against `playcanvas/splat-transform` output before
-the encoder is considered done; if it differs, this section is corrected.
+The exact width rule is the one detail not pinned down by the prose spec. It
+was verified against `@playcanvas/splat-transform` v3.1.4 (`write-sog.ts`,
+whose rule is exactly the above) by converting degree-0 PLY checkpoints of
+5/64/100/1000/5000 splats and reading the WebP dimensions of its output:
+4x4, 8x8, 12x12, 32x32, 72x72. The original `ceil(sqrt(count))` rule guessed
+here differed at three of those counts and was corrected to match.
 
 ### Attribute encoding
 

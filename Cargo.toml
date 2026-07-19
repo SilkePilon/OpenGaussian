@@ -37,6 +37,7 @@ tempfile = "3"
 ureq = "2"
 serial_test = "3"
 flate2 = "1"
+zip = { version = "2", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 # Matches brush's rand pin so the debug splat generator shares its Rng traits.

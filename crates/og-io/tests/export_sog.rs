@@ -1,0 +1,204 @@
+//! SOG v2 writer tests.
+//!
+//! The round-trip tests decode the archive by hand rather than using a SOG
+//! reader, because a bug shared between a writer and its own reader would
+//! cancel out and pass.
+
+use std::io::{Cursor, Read};
+
+use og_io::export::SplatBuffers;
+use og_io::export::sog::write_sog;
+
+fn sample_splats(sh_degree: u8) -> SplatBuffers {
+    let n = 64;
+    let dim = match sh_degree {
+        0 => 0,
+        1 => 3,
+        2 => 8,
+        _ => 15,
+    };
+    let mut s = SplatBuffers {
+        sh_degree,
+        ..Default::default()
+    };
+    for i in 0..n {
+        let f = i as f32;
+        s.means.push([f * 0.1 - 3.0, f * -0.05 + 1.0, f * 0.02]);
+        s.scales.push([-4.0 + f * 0.01, -3.5, -5.0 + f * 0.02]);
+        let norm = (1.0 + f * f).sqrt();
+        s.rotations.push([f / norm, 0.0, 0.0, 1.0 / norm]);
+        s.alphas.push(f * 0.1 - 3.0);
+        s.colors.push([f * 0.01, 0.5 - f * 0.01, -0.2 + f * 0.005]);
+        for k in 0..dim * 3 {
+            s.sh.push(((i + k) as f32 * 0.01).sin());
+        }
+    }
+    s
+}
+
+fn write_to_vec(splats: &SplatBuffers) -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    write_sog(&mut out, splats).expect("write_sog failed");
+    out.into_inner()
+}
+
+fn read_entry(archive: &[u8], name: &str) -> Vec<u8> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive.to_vec())).expect("not a zip");
+    let mut file = zip
+        .by_name(name)
+        .unwrap_or_else(|_| panic!("missing entry {name}"));
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).expect("read entry");
+    buf
+}
+
+fn meta(archive: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(&read_entry(archive, "meta.json")).expect("meta.json is not JSON")
+}
+
+fn decode_webp(bytes: &[u8]) -> image::RgbaImage {
+    image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
+        .expect("webp decode failed")
+        .to_rgba8()
+}
+
+#[test]
+fn meta_json_has_spec_shape() {
+    let archive = write_to_vec(&sample_splats(0));
+    let m = meta(&archive);
+    assert_eq!(m["version"], 2);
+    assert_eq!(m["count"], 64);
+    assert_eq!(m["antialias"], false);
+    assert_eq!(m["means"]["files"][0], "means_l.webp");
+    assert_eq!(m["means"]["files"][1], "means_u.webp");
+    assert_eq!(m["means"]["mins"].as_array().expect("mins").len(), 3);
+    assert_eq!(m["means"]["maxs"].as_array().expect("maxs").len(), 3);
+    assert_eq!(m["scales"]["codebook"].as_array().expect("cb").len(), 256);
+    assert_eq!(m["sh0"]["codebook"].as_array().expect("cb").len(), 256);
+    assert_eq!(m["quats"]["files"][0], "quats.webp");
+    assert!(
+        m.get("shN").is_none(),
+        "degree-0 scenes must not emit an shN block"
+    );
+}
+
+#[test]
+fn archive_contains_expected_entries() {
+    let archive = write_to_vec(&sample_splats(0));
+    for name in [
+        "meta.json",
+        "means_l.webp",
+        "means_u.webp",
+        "scales.webp",
+        "quats.webp",
+        "sh0.webp",
+    ] {
+        let bytes = read_entry(&archive, name);
+        assert!(!bytes.is_empty(), "{name} is empty");
+    }
+}
+
+#[test]
+fn positions_round_trip_within_tolerance() {
+    let splats = sample_splats(0);
+    let archive = write_to_vec(&splats);
+    let m = meta(&archive);
+    let lower = decode_webp(&read_entry(&archive, "means_l.webp"));
+    let upper = decode_webp(&read_entry(&archive, "means_u.webp"));
+
+    let mins: Vec<f32> = m["means"]["mins"]
+        .as_array()
+        .expect("mins")
+        .iter()
+        .map(|v| v.as_f64().expect("float") as f32)
+        .collect();
+    let maxs: Vec<f32> = m["means"]["maxs"]
+        .as_array()
+        .expect("maxs")
+        .iter()
+        .map(|v| v.as_f64().expect("float") as f32)
+        .collect();
+
+    let unlog = |n: f32| n.signum() * (n.abs().exp() - 1.0);
+    let mut decoded = Vec::new();
+    for i in 0..splats.means.len() {
+        let (w, _) = (lower.width() as usize, lower.height());
+        let (x, y) = ((i % w) as u32, (i / w) as u32);
+        let lo = lower.get_pixel(x, y);
+        let hi = upper.get_pixel(x, y);
+        let mut p = [0.0f32; 3];
+        for c in 0..3 {
+            let q = ((hi[c] as u32) << 8 | lo[c] as u32) as f32 / 65535.0;
+            p[c] = unlog(mins[c] + (maxs[c] - mins[c]) * q);
+        }
+        decoded.push(p);
+    }
+
+    // Splats are Morton-reordered, so match each source point to its nearest
+    // decoded point rather than assuming index order.
+    for want in &splats.means {
+        let best = decoded
+            .iter()
+            .map(|got| {
+                (0..3)
+                    .map(|c| (got[c] - want[c]).powi(2))
+                    .sum::<f32>()
+                    .sqrt()
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(best < 0.01, "no decoded position within 0.01 of {want:?}");
+    }
+}
+
+#[test]
+fn opacity_round_trips_through_sh0_alpha() {
+    let splats = sample_splats(0);
+    let archive = write_to_vec(&splats);
+    let sh0 = decode_webp(&read_entry(&archive, "sh0.webp"));
+
+    let mut want: Vec<f32> = splats
+        .alphas
+        .iter()
+        .map(|a| 1.0 / (1.0 + (-a).exp()))
+        .collect();
+    let mut got: Vec<f32> = (0..splats.means.len())
+        .map(|i| {
+            let w = sh0.width() as usize;
+            sh0.get_pixel((i % w) as u32, (i / w) as u32)[3] as f32 / 255.0
+        })
+        .collect();
+
+    want.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+    got.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+    for (g, w) in got.iter().zip(&want) {
+        assert!((g - w).abs() < 0.01, "opacity {g} vs expected {w}");
+    }
+}
+
+#[test]
+fn rejects_inconsistent_buffers() {
+    let mut splats = sample_splats(0);
+    splats.alphas.pop();
+    let mut out = Cursor::new(Vec::new());
+    assert!(write_sog(&mut out, &splats).is_err());
+}
+
+#[test]
+fn rejects_empty_input_without_panicking() {
+    let mut out = Cursor::new(Vec::new());
+    let err = write_sog(&mut out, &SplatBuffers::default())
+        .expect_err("an empty scene has nothing to export");
+    assert!(err.to_string().contains("no splats"));
+}
+
+#[test]
+fn encodes_single_splat_without_panicking() {
+    let mut splats = sample_splats(0);
+    splats.means.truncate(1);
+    splats.scales.truncate(1);
+    splats.rotations.truncate(1);
+    splats.alphas.truncate(1);
+    splats.colors.truncate(1);
+    let archive = write_to_vec(&splats);
+    assert_eq!(meta(&archive)["count"], 1);
+}

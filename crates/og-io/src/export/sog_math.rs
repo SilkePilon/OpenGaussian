@@ -3,10 +3,6 @@
 //! Kept separate from `sog.rs` so the fiddly bit-twiddling is unit-testable
 //! without building textures or ZIP archives.
 
-// The SOG writer that consumes these lands separately; until then only the
-// tests below call them. Drop this once `sog.rs` exists.
-#![allow(dead_code)]
-
 use super::to_u8;
 
 /// Spread the low 21 bits of `n` so each bit lands 3 apart.
@@ -29,6 +25,9 @@ pub(crate) fn log_signed(v: f32) -> f32 {
     v.signum() * (1.0 + v.abs()).ln()
 }
 
+/// Inverse of [`log_signed`]. Test-only: the writer never decodes, and the
+/// integration tests inline their own decoder so a shared bug can't cancel.
+#[cfg(test)]
 pub(crate) fn unlog_signed(v: f32) -> f32 {
     v.signum() * (v.abs().exp() - 1.0)
 }
@@ -138,7 +137,9 @@ pub(crate) fn encode_quat(q: [f32; 4]) -> [u8; 4] {
     out
 }
 
-/// Inverse of [`encode_quat`]. Returns `[x, y, z, w]`.
+/// Inverse of [`encode_quat`]. Returns `[x, y, z, w]`. Test-only, as with
+/// [`unlog_signed`].
+#[cfg(test)]
 pub(crate) fn decode_quat(px: [u8; 4]) -> [f32; 4] {
     let largest = (px[3].saturating_sub(252)) as usize;
     let mut wxyz = [0.0f32; 4];
@@ -157,11 +158,15 @@ pub(crate) fn decode_quat(px: [u8; 4]) -> [f32; 4] {
     [wxyz[1], wxyz[2], wxyz[3], wxyz[0]]
 }
 
-/// Texture dimensions covering `count` splats, as close to square as
-/// possible.
+/// Texture dimensions covering `count` splats.
+///
+/// Matches the reference writer (`@playcanvas/splat-transform` v3.1.4,
+/// `write-sog.ts`): `width = ceil(sqrt(count) / 4) * 4`,
+/// `height = ceil(count / width / 4) * 4` — near-square, with both
+/// dimensions rounded up to a multiple of 4.
 pub(crate) fn texture_dims(count: usize) -> (u32, u32) {
-    let width = ((count as f64).sqrt().ceil() as u32).max(1);
-    let height = (count as u32).div_ceil(width).max(1);
+    let width = ((count as f64).sqrt() / 4.0).ceil().max(1.0) as u32 * 4;
+    let height = (count as u32).div_ceil(width * 4).max(1) * 4;
     (width, height)
 }
 
@@ -259,6 +264,21 @@ mod tests {
                 (w as usize) * (h as usize) >= count,
                 "{w}x{h} does not cover {count} splats"
             );
+        }
+    }
+
+    #[test]
+    fn texture_dims_match_reference_writer() {
+        // Dimensions observed from @playcanvas/splat-transform v3.1.4 output
+        // for the same splat counts (see task-3 verification).
+        for (count, dims) in [
+            (5usize, (4, 4)),
+            (64, (8, 8)),
+            (100, (12, 12)),
+            (1000, (32, 32)),
+            (5000, (72, 72)),
+        ] {
+            assert_eq!(texture_dims(count), dims, "count {count}");
         }
     }
 }

@@ -9,7 +9,9 @@ flate2 = { workspace = true }
 gstreamer = { workspace = true }
 gstreamer-app = { workspace = true }
 image = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+zip = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
