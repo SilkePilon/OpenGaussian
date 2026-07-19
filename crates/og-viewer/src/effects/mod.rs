@@ -407,7 +407,10 @@ impl EffectTrack {
     /// Moves a clip to `start_s` on `lane`, keeping its length inside the timeline.
     pub fn move_clip(&mut self, id: u32, start_s: f32, lane: u8, duration_s: f32) {
         let Some(clip) = self.get_mut(id) else { return };
-        let len = clip.length_s().max(MIN_CLIP_S).min(duration_s.max(MIN_CLIP_S));
+        let len = clip
+            .length_s()
+            .max(MIN_CLIP_S)
+            .min(duration_s.max(MIN_CLIP_S));
         let start = start_s.clamp(0.0, (duration_s - len).max(0.0));
         clip.start_s = start;
         clip.end_s = start + len;
@@ -422,7 +425,11 @@ impl EffectTrack {
         let Some(clip) = self.get_mut(id) else { return };
         let start = start_s.clamp(0.0, duration_s);
         let end = end_s.clamp(0.0, duration_s);
-        let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
         let hi = (hi.max(lo + MIN_CLIP_S)).min(duration_s);
         let lo = (hi - MIN_CLIP_S).min(lo).max(0.0);
         clip.start_s = lo;
