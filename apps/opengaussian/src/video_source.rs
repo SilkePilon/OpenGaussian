@@ -96,11 +96,33 @@ where
     stack.add_named(&url_page, Some("url"));
     stack.add_named(&progress_page, Some("progress"));
 
+    let back = gtk::Button::from_icon_name("go-previous-symbolic");
+    back.set_tooltip_text(Some("Back to the video sources"));
+    back.set_visible(false);
+    let header = adw::HeaderBar::new();
+    header.pack_start(&back);
+    header.set_title_widget(Some(&adw::WindowTitle::new("Add Video", "")));
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&stack));
+
     let dialog = adw::Dialog::builder()
         .title("Add Video")
         .content_width(480)
-        .child(&stack)
+        .child(&toolbar)
         .build();
+
+    back.connect_clicked(clone!(
+        #[weak]
+        stack,
+        move |_| stack.set_visible_child_name("choose")
+    ));
+    stack.connect_visible_child_name_notify(clone!(
+        #[weak]
+        back,
+        move |stack| back.set_visible(stack.visible_child_name().as_deref() == Some("url"))
+    ));
 
     local.connect_activated(clone!(
         #[weak]
@@ -239,9 +261,17 @@ fn start_download<F>(
     let flag = cancel.clone();
     crate::runtime().spawn_blocking(move || {
         let info = youtube::probe(&bin, &url);
+        let cached = info
+            .as_ref()
+            .ok()
+            .and_then(|info| youtube::existing_download(&dest, &info.id));
         let _ = tx.send(Msg::Probed(info));
         if flag.load(Ordering::Relaxed) {
             let _ = tx.send(Msg::Done(Err(youtube::YoutubeError::Cancelled)));
+            return;
+        }
+        if let Some(path) = cached {
+            let _ = tx.send(Msg::Done(Ok(path)));
             return;
         }
         let progress_tx = tx.clone();
@@ -270,6 +300,12 @@ fn start_download<F>(
                 }
                 Msg::Done(result) => {
                     match result {
+                        Ok(_) | Err(youtube::YoutubeError::Cancelled)
+                            if cancel.load(Ordering::Relaxed) =>
+                        {
+                            ui.back_to_url_page();
+                            ui.win.show_toast("Download cancelled");
+                        }
                         Ok(path) => {
                             ui.dialog.close();
                             on_video(path);
