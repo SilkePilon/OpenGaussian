@@ -271,6 +271,34 @@ var, missing GStreamer plugin element) are expected to skip themselves
 gracefully rather than fail — see `crates/og-io/tests/video_extract.rs` for
 the pattern.
 
+**No test in this workspace touches the network.** That includes the
+YouTube-download tier: `og-io`'s `youtube::` unit tests drive a fake
+`yt-dlp` shell script written into a temp directory, so they exercise the
+argument construction, progress parsing and error classification without
+ever contacting YouTube. The one thing that cannot be covered this way —
+a real download — is a manual check.
+
+### Video section tests
+
+`crates/og-io/tests/video_sections.rs` is the section-extraction tier. It
+builds its fixture with GStreamer rather than ffmpeg: `videotestsrc` feeds
+three solid-colour segments (red, then green, then blue) through `x264enc`
+/ `mp4mux` into a temp MP4, so every point in the clip has a known colour.
+The tests then extract sections that fall inside one colour band each and
+assert the **colour of the extracted frames** — which proves the seek
+landed in the right footage, not merely that the right number of JPEGs came
+out. Continuous `frame_00001.jpg…` numbering across sections and the
+`ImportReport.skipped` entry for a section that yields no frames are checked
+the same way.
+
+Like the other GStreamer tests, it skips itself if `x264enc` and friends are
+missing. Run the video tiers on their own with:
+
+```sh
+cargo test -p og-io --test video_sections --test video_extract
+cargo test -p og-io --lib youtube::
+```
+
 ### Video render test
 
 `tests-e2e/video_render.rs` covers everything the "Render Video" button
@@ -293,6 +321,38 @@ dialog without a mouse:
 OPENGAUSSIAN_AUTORUN=<project dir> OPENGAUSSIAN_AUTORUN_VIDEO=/tmp/smoke.mp4 \
   cargo run
 ```
+
+### Video picker smoke run
+
+The section picker has the same kind of hook. In a debug build,
+
+```
+OPENGAUSSIAN_AUTORUN_VIDEO_PICKER="<project-dir>|<video-path>"
+```
+
+opens the project, opens the picker on the video, waits 3 s for the playbin
+to preroll and report a duration, replaces the sections with two fixed ones
+(10–30 % and 60–80 % of the clip) and presses **Extract Frames**. Note the
+`|` separator between the two paths. Everything downstream — the picker
+widgets, the import panel, the progress dialog and the project manifest
+update — runs exactly as it does for a user's clicks; only the pointer
+events are synthesised.
+
+```sh
+cargo build -p opengaussian
+mkdir -p /tmp/og-picker/proj
+gst-launch-1.0 -e videotestsrc num-buffers=300 \
+  ! video/x-raw,width=320,height=240,framerate=30/1 \
+  ! x264enc ! mp4mux ! filesink location=/tmp/og-picker/clip.mp4
+OPENGAUSSIAN_AUTORUN_VIDEO_PICKER="/tmp/og-picker/proj|/tmp/og-picker/clip.mp4" \
+  timeout 45 ./target/debug/opengaussian 2>&1 | tee /tmp/og-picker/log.txt
+```
+
+The project directory must already be a project (a `project.json` next to
+`images/`); create it from the welcome screen once. Expect
+`autorun: extracting 2 sections` in the log, no line matching
+`CRITICAL` or `WARNING **`, frames in `<project>/images`, and
+`import.image_count` updated in `project.json`.
 
 ### End-to-end pipeline test
 

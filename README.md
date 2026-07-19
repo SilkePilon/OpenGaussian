@@ -13,9 +13,16 @@ built with GTK4/libadwaita, and running end-to-end on your own machine.
 
 The whole pipeline runs locally, driven from a four-stage workflow:
 
-1. **Import** — bring in a folder of photos, or a video: frames are
-   extracted with GStreamer and scored for sharpness so blurry frames are
-   dropped automatically.
+1. **Import** — bring in a folder of photos, or a video from a local file or
+   a YouTube URL. Video opens a picker that plays the clip and lets you mark
+   any number of sections on a timeline, so only the parts of the walkthrough
+   you actually want become frames. Frames are extracted with GStreamer and
+   scored for sharpness so blurry frames are dropped automatically. YouTube
+   downloads need `yt-dlp`; if it isn't installed, the app offers to install
+   a managed copy for the current user (and to update it later, since a stale
+   `yt-dlp` is the usual cause of download failures). Downloaded videos are
+   kept in the project's `source/` folder, so re-picking sections costs no
+   second download.
 2. **Poses** — camera poses are recovered with a bundled [COLMAP] build:
    feature extraction, matching, then the global mapper (the former GLOMAP
    pipeline, merged into COLMAP 4.0 when the standalone tool was retired),
@@ -47,7 +54,7 @@ Once a model is trained, the 3D view also does the finishing work:
   write are greyed out rather than failing mid-render.
 
 Everything is a plain directory on disk (`project.json`, `images/`,
-`sparse/`, `checkpoints/`, `camera.json`), so intermediate results are inspectable and
+`sparse/`, `checkpoints/`, `source/`, `camera.json`), so intermediate results are inspectable and
 reusable with other 3DGS tooling.
 
 [COLMAP]: https://colmap.github.io
@@ -74,7 +81,8 @@ cargo run --release
 
 1. Launch OpenGaussian and create a project (a folder that will hold
    everything the pipeline produces).
-2. **Import**: drop in 20–200 photos of a scene (or a video walkthrough).
+2. **Import**: drop in 20–200 photos of a scene, or add a video walkthrough
+   from a file or a YouTube link and mark the sections worth keeping.
    Move around the subject as you capture — parallax is what makes the
    reconstruction work; avoid pure rotation from one spot.
 3. **Poses**: pick the matcher (*Sequential* for video frames, *Exhaustive*

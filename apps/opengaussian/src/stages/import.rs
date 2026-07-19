@@ -296,6 +296,11 @@ impl ImportPanel {
         });
     }
 
+    #[cfg(debug_assertions)]
+    pub fn debug_begin_video_import(&self, video: PathBuf, opts: ExtractOptions) {
+        self.begin_video_import(video, opts);
+    }
+
     fn begin_video_import(&self, video: PathBuf, opts: ExtractOptions) {
         self.start_import("video", "Decoding video…", move |dest, progress| {
             og_io::video::extract_frames(&video, dest, &opts, progress)

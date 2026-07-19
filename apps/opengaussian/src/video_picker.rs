@@ -453,6 +453,36 @@ where
 
     refresh();
     window.present();
+
+    #[cfg(debug_assertions)]
+    if std::env::var_os("OPENGAUSSIAN_AUTORUN_VIDEO_PICKER").is_some() {
+        let state = state.clone();
+        let extract_btn = extract_btn.clone();
+        let refresh = refresh.clone();
+        glib::timeout_add_seconds_local_once(3, move || {
+            let duration = state.duration_s.get();
+            let mut sections = SectionList::new();
+            sections.insert(Section::new(duration * 0.1, duration * 0.3));
+            sections.insert(Section::new(duration * 0.6, duration * 0.8));
+            state.whole_clip.set(false);
+            *state.sections.borrow_mut() = sections;
+            refresh();
+            extract_btn.emit_clicked();
+        });
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn debug_present(win: &crate::window::Window, video: PathBuf) {
+    let panel_win = win.clone();
+    present(win, video, move |video, opts| {
+        tracing::info!(
+            "autorun: extracting {} sections from {}",
+            opts.sections.len(),
+            video.display()
+        );
+        panel_win.debug_extract_video(video, opts);
+    });
 }
 
 fn pause(playbin: &gst::Element, play_btn: &gtk::Button) {

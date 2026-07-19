@@ -50,6 +50,8 @@ mod imp {
         pub train_panel: RefCell<Option<crate::stages::train::TrainPanel>>,
         #[cfg(debug_assertions)]
         pub poses_panel: RefCell<Option<crate::stages::poses::PosesPanel>>,
+        #[cfg(debug_assertions)]
+        pub import_panel: RefCell<Option<crate::stages::import::ImportPanel>>,
         pub viewport: crate::viewport::Viewport,
         pub viewer_window: RefCell<Option<adw::Window>>,
         pub project: RefCell<Option<Rc<RefCell<Project>>>>,
@@ -79,13 +81,15 @@ mod imp {
 
             let train_panel = crate::stages::train::TrainPanel::new();
             let poses_panel = crate::stages::poses::PosesPanel::new();
+            let import_panel = crate::stages::import::ImportPanel::new();
             #[cfg(debug_assertions)]
             {
                 *self.train_panel.borrow_mut() = Some(train_panel.clone());
                 *self.poses_panel.borrow_mut() = Some(poses_panel.clone());
+                *self.import_panel.borrow_mut() = Some(import_panel.clone());
             }
             let panels: [gtk::Widget; 4] = [
-                crate::stages::import::ImportPanel::new().upcast(),
+                import_panel.upcast(),
                 poses_panel.upcast(),
                 train_panel.upcast(),
                 crate::stages::export::ExportPanel::new().upcast(),
@@ -245,6 +249,30 @@ mod imp {
                                 tracing::info!("autorun: starting pose recovery");
                                 panel.debug_start();
                             }
+                        }
+                    ),
+                );
+            }
+
+            #[cfg(debug_assertions)]
+            if let Ok(spec) = std::env::var("OPENGAUSSIAN_AUTORUN_VIDEO_PICKER") {
+                let (dir, video) = spec.split_once('|').unwrap_or((spec.as_str(), ""));
+                let dir = dir.to_owned();
+                let video = std::path::PathBuf::from(video);
+                glib::timeout_add_seconds_local_once(
+                    2,
+                    clone!(
+                        #[weak]
+                        obj,
+                        move || {
+                            match og_core::project::Project::open(std::path::Path::new(&dir)) {
+                                Ok(project) => obj.set_project(project),
+                                Err(e) => {
+                                    tracing::error!("autorun: could not open {dir}: {e}");
+                                    return;
+                                }
+                            }
+                            crate::video_picker::debug_present(&obj, video.clone());
                         }
                     ),
                 );
@@ -431,6 +459,17 @@ impl Window {
 
     pub fn timeline_slot(&self) -> &RefCell<Option<crate::timeline::Timeline>> {
         &self.imp().timeline
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_extract_video(
+        &self,
+        video: std::path::PathBuf,
+        opts: og_io::video::ExtractOptions,
+    ) {
+        if let Some(panel) = self.imp().import_panel.borrow().as_ref() {
+            panel.debug_begin_video_import(video, opts);
+        }
     }
 
     fn load_camera_state(&self) {
