@@ -5,7 +5,7 @@ pub mod settings;
 pub use brush_process::slot::Slot;
 pub use brush_process::{burn_init_device, burn_init_setup};
 pub use brush_render::Splats;
-pub use og_io::spz::SplatBuffers as RawSplats;
+pub use og_io::export::SplatBuffers as RawSplats;
 pub use session::{
     TrainEvent, TrainSession, export_ply_from, export_ply_splats, read_splats, read_splats_from,
     splat_means,

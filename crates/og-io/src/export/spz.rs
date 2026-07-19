@@ -3,23 +3,14 @@ use std::io::Write;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
+use super::{SplatBuffers, dim_for_degree, sigmoid, to_u8};
+
 const MAGIC: u32 = 0x5053_474e;
 const VERSION: u32 = 2;
 const FRACTIONAL_BITS: u8 = 12;
 const COLOR_SCALE: f32 = 0.15;
 const SH1_BITS: u8 = 5;
 const SH_REST_BITS: u8 = 4;
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SplatBuffers {
-    pub means: Vec<[f32; 3]>,
-    pub scales: Vec<[f32; 3]>,
-    pub rotations: Vec<[f32; 4]>,
-    pub alphas: Vec<f32>,
-    pub colors: Vec<[f32; 3]>,
-    pub sh: Vec<f32>,
-    pub sh_degree: u8,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpzError {
@@ -44,24 +35,6 @@ pub enum SpzError {
     TooManySplats(usize),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-}
-
-fn dim_for_degree(degree: u8) -> usize {
-    match degree {
-        0 => 0,
-        1 => 3,
-        2 => 8,
-        3 => 15,
-        _ => 0,
-    }
-}
-
-fn to_u8(x: f32) -> u8 {
-    x.round().clamp(0.0, 255.0) as u8
-}
-
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
 }
 
 fn quantize_sh(x: f32, bucket_size: i32) -> u8 {
