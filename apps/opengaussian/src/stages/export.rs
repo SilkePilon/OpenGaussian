@@ -38,7 +38,29 @@ impl Format {
     }
 }
 
-const FORMATS: &[&str] = &["PLY", "SPZ", "SOG", "glTF (provisional)"];
+/// The format combo's rows, in display order.
+///
+/// One table so the labels and the index -> [`Format`] mapping cannot drift:
+/// reordering a row moves both at once. The combo model is built from
+/// [`format_labels`] and the selection is read back through
+/// [`format_at`], both of which read this.
+const FORMAT_ROWS: &[(&str, Format)] = &[
+    ("PLY", Format::Ply),
+    ("SPZ", Format::Spz),
+    ("SOG", Format::Sog),
+    ("glTF (provisional)", Format::Gltf),
+];
+
+fn format_labels() -> Vec<&'static str> {
+    FORMAT_ROWS.iter().map(|(label, _)| *label).collect()
+}
+
+/// The format at combo position `index`, defaulting to the first row.
+fn format_at(index: u32) -> Format {
+    FORMAT_ROWS
+        .get(index as usize)
+        .map_or(FORMAT_ROWS[0].1, |(_, format)| *format)
+}
 
 mod imp {
     use super::*;
@@ -76,7 +98,7 @@ mod imp {
 
             self.format_row.set_title("Format");
             self.format_row
-                .set_model(Some(&gtk::StringList::new(FORMATS)));
+                .set_model(Some(&gtk::StringList::new(&format_labels())));
 
             self.source_row.set_title("Source");
             self.source_row.add_css_class("property");
@@ -236,7 +258,7 @@ impl ExportPanel {
 
         if imp.format_row.model().is_none() {
             imp.format_row
-                .set_model(Some(&gtk::StringList::new(FORMATS)));
+                .set_model(Some(&gtk::StringList::new(&format_labels())));
             imp.format_row.set_selected(0);
         }
         imp.format_row.set_tooltip_text(Some(
@@ -253,12 +275,7 @@ impl ExportPanel {
     }
 
     fn selected_format(&self) -> Format {
-        match self.imp().format_row.selected() {
-            1 => Format::Spz,
-            2 => Format::Sog,
-            3 => Format::Gltf,
-            _ => Format::Ply,
-        }
+        format_at(self.imp().format_row.selected())
     }
 
     fn export_flow(&self) {
@@ -401,20 +418,27 @@ async fn run_export(
             .context("checkpoint scan task failed")?
             .context("no checkpoint found — run training again")?;
         create_parent(&path).await?;
-        tokio::fs::copy(&newest, &path)
+        let temp = temp_beside(&path).await?;
+        tokio::fs::copy(&newest, temp.path())
             .await
             .with_context(|| format!("copying {} to {}", newest.display(), path.display()))?;
-        return Ok(());
+        return persist(temp, &path).await;
     }
 
     if format == Format::Ply {
         create_parent(&path).await?;
-        return match edited {
-            Some(splats) => og_train::export_ply_splats(splats, &path).await,
+        // The PLY writers take a path rather than a handle, so they get the
+        // temp file's path; the rename below is what makes the export
+        // visible.
+        let temp = temp_beside(&path).await?;
+        match edited {
+            Some(splats) => og_train::export_ply_splats(splats, temp.path()).await?,
             None => {
-                og_train::export_ply_from(view.as_ref().expect("live implies Some"), &path).await
+                og_train::export_ply_from(view.as_ref().expect("live implies Some"), temp.path())
+                    .await?
             }
-        };
+        }
+        return persist(temp, &path).await;
     }
 
     let raw = match edited {
@@ -433,12 +457,9 @@ async fn run_export(
     };
 
     create_parent(&path).await?;
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        // Write beside the target and rename, so a failure never leaves a
-        // half-written file where the user asked for their export.
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(dir)
-            .with_context(|| format!("creating a temporary file in {}", dir.display()))?;
+    let temp = temp_beside(&path).await?;
+    let temp = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::NamedTempFile> {
+        let mut temp = temp;
         match format {
             Format::Spz => {
                 og_io::export::spz::write_spz(&mut temp, &raw).context("encoding SPZ")?;
@@ -452,12 +473,46 @@ async fn run_export(
             Format::Ply => unreachable!("PLY is handled above"),
         }
         temp.flush().context("flushing export")?;
-        temp.persist(&path)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        Ok(temp)
     })
     .await
-    .context("export write task failed")?
+    .context("export write task failed")??;
+    persist(temp, &path).await
+}
+
+/// A temporary file in the destination's directory.
+///
+/// Every export writes here first and is renamed into place by [`persist`],
+/// so a failed export leaves no partial file at the path the user chose —
+/// including the PLY paths, which write through a path rather than a handle.
+/// Same directory, so the rename is atomic rather than a cross-filesystem
+/// copy.
+async fn temp_beside(path: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
+    use anyhow::Context as _;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        tempfile::NamedTempFile::new_in(&dir)
+            .with_context(|| format!("creating a temporary file in {}", dir.display()))
+    })
+    .await
+    .context("temporary file task failed")?
+}
+
+/// Rename a completed export into place, replacing any previous file.
+async fn persist(temp: tempfile::NamedTempFile, path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let dest = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        temp.persist(&dest)
+            .with_context(|| format!("writing {}", dest.display()))?;
+        anyhow::Ok(())
+    })
+    .await
+    .context("export rename task failed")?
 }
 
 async fn create_parent(path: &Path) -> anyhow::Result<()> {
@@ -514,6 +569,58 @@ fn newest_checkpoint(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The combo is positional, so the labels and the formats they select
+    /// must come from one table. Reordering `FORMAT_ROWS` keeps this passing;
+    /// reintroducing a hand-written index match would not.
+    #[test]
+    fn combo_indices_map_to_their_own_labels() {
+        let labels = format_labels();
+        assert_eq!(labels.len(), FORMAT_ROWS.len());
+        for (i, (label, format)) in FORMAT_ROWS.iter().enumerate() {
+            assert_eq!(labels[i], *label);
+            assert_eq!(format_at(i as u32), *format, "row {i} ({label})");
+        }
+        // Every format is reachable, so none can be silently dropped.
+        for format in [Format::Ply, Format::Spz, Format::Sog, Format::Gltf] {
+            assert!(
+                FORMAT_ROWS.iter().any(|(_, f)| *f == format),
+                "{format:?} has no combo row"
+            );
+        }
+        // GTK's "no selection" sentinel must not pick a random format.
+        assert_eq!(format_at(u32::MAX), Format::Ply);
+    }
+
+    /// The atomicity guarantee: nothing appears at the destination until the
+    /// rename, and a dropped temp file cleans itself up.
+    #[tokio::test]
+    async fn temp_file_only_becomes_the_export_on_persist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("scene.ply");
+
+        let temp = temp_beside(&dest).await.unwrap();
+        std::fs::write(temp.path(), b"partial").unwrap();
+        assert!(!dest.exists(), "destination must stay absent until persist");
+        assert_eq!(temp.path().parent(), dest.parent(), "same directory");
+
+        // A failed export drops the temp file instead of persisting it.
+        let stray = temp.path().to_path_buf();
+        drop(temp);
+        assert!(!stray.exists(), "dropped temp file must be removed");
+        assert!(!dest.exists(), "a failed export leaves no partial file");
+
+        let temp = temp_beside(&dest).await.unwrap();
+        std::fs::write(temp.path(), b"complete").unwrap();
+        persist(temp, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
+
+        // Persisting again replaces the previous export.
+        let temp = temp_beside(&dest).await.unwrap();
+        std::fs::write(temp.path(), b"newer").unwrap();
+        persist(temp, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"newer");
+    }
 
     #[test]
     fn suggested_name_sanitizes_spaces_and_separators() {
