@@ -83,7 +83,7 @@ Case 3 needs a new function in og-train:
 ```rust
 pub async fn read_splats_from_checkpoint(
     path: &Path,
-    device: &burn::tensor::Device,
+    device: burn_wgpu::WgpuDevice,
 ) -> anyhow::Result<RawSplats>
 ```
 
