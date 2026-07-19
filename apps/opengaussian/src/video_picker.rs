@@ -89,7 +89,6 @@ fn call_refresh(slot: &RefreshSlot) {
     }
 }
 
-#[allow(dead_code)]
 pub fn present<F>(win: &crate::window::Window, video: PathBuf, on_extract: F)
 where
     F: Fn(PathBuf, ExtractOptions) + 'static,

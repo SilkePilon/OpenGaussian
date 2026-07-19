@@ -22,7 +22,6 @@ fn looks_like_url(text: &str) -> bool {
     (text.starts_with("http://") || text.starts_with("https://")) && text.len() > 10
 }
 
-#[allow(dead_code)]
 pub fn present<F>(win: &crate::window::Window, on_video: F)
 where
     F: Fn(PathBuf) + Clone + 'static,

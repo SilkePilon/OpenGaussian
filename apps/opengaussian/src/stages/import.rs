@@ -234,7 +234,7 @@ impl ImportPanel {
             return;
         }
         if paths.len() == 1 && is_video(&paths[0]) {
-            self.video_options_flow(paths[0].clone());
+            self.open_video_picker(paths[0].clone());
             return;
         }
         let mut sources = Vec::new();
@@ -278,65 +278,15 @@ impl ImportPanel {
 
     fn add_video_flow(&self) {
         let Some(win) = self.window() else { return };
-        let filter = gtk::FileFilter::new();
-        filter.set_name(Some("Videos"));
-        for ext in VIDEO_EXTENSIONS {
-            filter.add_suffix(ext);
-        }
-        let dialog = file_dialog("Add Video", &filter);
         let panel = self.clone();
-        glib::spawn_future_local(async move {
-            let Ok(file) = dialog.open_future(Some(&win)).await else {
-                return;
-            };
-            if let Some(path) = file.path() {
-                panel.video_options_flow(path);
-            }
-        });
+        crate::video_source::present(&win, move |path| panel.open_video_picker(path));
     }
 
-    fn video_options_flow(&self, video: PathBuf) {
+    fn open_video_picker(&self, video: PathBuf) {
         let Some(win) = self.window() else { return };
-
-        let spin = adw::SpinRow::with_range(1.0, 120.0, 1.0);
-        spin.set_title("Keep 1 frame every N");
-        spin.set_value(10.0);
-        let sharp = adw::SwitchRow::new();
-        sharp.set_title("Prefer sharpest frame");
-        sharp.set_active(true);
-
-        let list = gtk::ListBox::new();
-        list.add_css_class("boxed-list");
-        list.set_selection_mode(gtk::SelectionMode::None);
-        list.append(&spin);
-        list.append(&sharp);
-
-        let name = video
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| video.display().to_string());
-        let alert = adw::AlertDialog::builder()
-            .heading("Extract Frames")
-            .body(format!("Frames from {name} will be added to the project."))
-            .extra_child(&list)
-            .close_response("cancel")
-            .default_response("extract")
-            .build();
-        alert.add_responses(&[("cancel", "Cancel"), ("extract", "Extract")]);
-        alert.set_response_appearance("extract", adw::ResponseAppearance::Suggested);
-
         let panel = self.clone();
-        glib::spawn_future_local(async move {
-            if alert.choose_future(Some(&win)).await != "extract" {
-                return;
-            }
-            let every_nth = spin.value() as u32;
-            let opts = ExtractOptions {
-                every_nth,
-                sharpness_window: if sharp.is_active() { every_nth } else { 0 },
-                sections: og_io::video::SectionList::new(),
-            };
-            panel.begin_video_import(video, opts);
+        crate::video_picker::present(&win, video, move |video, opts| {
+            panel.begin_video_import(video, opts)
         });
     }
 
