@@ -24,10 +24,11 @@ The whole pipeline runs locally, driven from a four-stage workflow:
    (burn/wgpu — works on any Vulkan-capable GPU, no CUDA required), with a
    live splat preview, PSNR/SSIM metrics, and pause/resume/stop control.
 4. **Export** — save the result as standard binary **PLY**, compact **[SPZ]**,
-   **[SOG]** (roughly 20x smaller than PLY, loads in PlayCanvas and SuperSplat),
-   or **[glTF]** with the `KHR_gaussian_splatting` extension. The glTF
-   extension is a Khronos release candidate and may change before
-   ratification.
+   **[SOG]** (a web-friendly bundle, several times smaller than PLY on the
+   scenes measured so far), or **[glTF]** with the `KHR_gaussian_splatting`
+   extension. The SOG and glTF writers follow the published specs but have not
+   yet been opened in a third-party viewer, and the glTF extension is a
+   Khronos release candidate that may change before ratification.
 
 Everything is a plain directory on disk (`project.json`, `images/`,
 `sparse/`, `checkpoints/`), so intermediate results are inspectable and
