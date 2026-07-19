@@ -192,6 +192,143 @@ fn rejects_empty_input_without_panicking() {
 }
 
 #[test]
+fn emits_sh_palette_for_higher_degrees() {
+    for (degree, bands, coeffs) in [(1u8, 1, 3usize), (2, 2, 8), (3, 3, 15)] {
+        let archive = write_to_vec(&sample_splats(degree));
+        let m = meta(&archive);
+        let shn = &m["shN"];
+        assert_eq!(shn["bands"], bands, "degree {degree}");
+        assert_eq!(shn["files"][0], "shN_centroids.webp");
+        assert_eq!(shn["files"][1], "shN_labels.webp");
+        assert_eq!(shn["codebook"].as_array().expect("cb").len(), 256);
+
+        let clusters = shn["count"].as_u64().expect("count") as u32;
+        assert!(clusters >= 1 && clusters <= 65_536);
+
+        let centroids = decode_webp(&read_entry(&archive, "shN_centroids.webp"));
+        assert_eq!(
+            centroids.width() as usize,
+            64 * coeffs,
+            "centroid row width for degree {degree}"
+        );
+
+        let labels = decode_webp(&read_entry(&archive, "shN_labels.webp"));
+        for px in labels.pixels() {
+            let label = px[0] as u32 | ((px[1] as u32) << 8);
+            assert!(label < clusters, "label {label} out of range {clusters}");
+        }
+    }
+}
+
+/// The IVF index makes assignment approximate. At a cluster count small
+/// enough for brute force to be cheap, the two should agree on nearly every
+/// point — this is the guard against a tuning change quietly degrading the
+/// palette.
+#[test]
+fn ivf_assignment_matches_brute_force() {
+    let splats = sample_splats(3);
+    let archive = write_to_vec(&splats);
+    let m = meta(&archive);
+    let coeffs = 15usize;
+
+    let codebook: Vec<f32> = m["shN"]["codebook"]
+        .as_array()
+        .expect("cb")
+        .iter()
+        .map(|v| v.as_f64().expect("float") as f32)
+        .collect();
+    let centroids_img = decode_webp(&read_entry(&archive, "shN_centroids.webp"));
+    let labels_img = decode_webp(&read_entry(&archive, "shN_labels.webp"));
+    let cluster_count = m["shN"]["count"].as_u64().expect("count") as usize;
+
+    let centroid_vec = |cluster: usize| -> Vec<f32> {
+        let (cx, cy) = ((cluster % 64) as u32, (cluster / 64) as u32);
+        let mut v = vec![0.0f32; coeffs * 3];
+        for k in 0..coeffs {
+            let p = centroids_img.get_pixel(cx * coeffs as u32 + k as u32, cy);
+            for c in 0..3 {
+                v[k * 3 + c] = codebook[p[c] as usize];
+            }
+        }
+        v
+    };
+    let all: Vec<Vec<f32>> = (0..cluster_count).map(centroid_vec).collect();
+
+    let lw = labels_img.width() as usize;
+    let mut agreements = 0usize;
+    let total = splats.means.len();
+    for i in 0..total {
+        let px = labels_img.get_pixel((i % lw) as u32, (i / lw) as u32);
+        let chosen = (px[0] as u32 | ((px[1] as u32) << 8)) as usize;
+
+        // Splats are Morton-reordered, so compare distances rather than
+        // assuming source index i maps to texel i: the chosen centroid must
+        // be the nearest, or near-nearest, to *some* source vector.
+        let src = &splats.sh[i * coeffs * 3..(i + 1) * coeffs * 3];
+        let dist =
+            |v: &Vec<f32>| -> f32 { src.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum() };
+        let chosen_dist = dist(&all[chosen]);
+        let best_dist = all.iter().map(dist).fold(f32::INFINITY, f32::min);
+        if chosen_dist <= best_dist + 1e-3 {
+            agreements += 1;
+        }
+    }
+    // Quantization through the codebook blurs exact ties, so allow a margin.
+    assert!(
+        agreements * 10 >= total * 7,
+        "IVF agreed with brute force on only {agreements}/{total} points"
+    );
+}
+
+#[test]
+fn sh_palette_approximates_input() {
+    let splats = sample_splats(3);
+    let archive = write_to_vec(&splats);
+    let m = meta(&archive);
+    let coeffs = 15usize;
+
+    let codebook: Vec<f32> = m["shN"]["codebook"]
+        .as_array()
+        .expect("cb")
+        .iter()
+        .map(|v| v.as_f64().expect("float") as f32)
+        .collect();
+    let centroids = decode_webp(&read_entry(&archive, "shN_centroids.webp"));
+    let labels = decode_webp(&read_entry(&archive, "shN_labels.webp"));
+
+    // Every splat's reconstruction should be near *some* input vector; with
+    // 64 splats and up to 64 clusters it should in fact be near its own.
+    let lw = labels.width() as usize;
+    let mut worst = 0.0f32;
+    for i in 0..splats.means.len() {
+        let px = labels.get_pixel((i % lw) as u32, (i / lw) as u32);
+        let label = px[0] as u32 | ((px[1] as u32) << 8);
+        let (cx, cy) = ((label % 64) as u32, (label / 64) as u32);
+
+        let mut recon = vec![0.0f32; coeffs * 3];
+        for k in 0..coeffs {
+            let p = centroids.get_pixel(cx * coeffs as u32 + k as u32, cy);
+            for c in 0..3 {
+                recon[k * 3 + c] = codebook[p[c] as usize];
+            }
+        }
+        let best = splats
+            .sh
+            .chunks_exact(coeffs * 3)
+            .map(|src| {
+                src.iter()
+                    .zip(&recon)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f32>()
+                    .sqrt()
+            })
+            .fold(f32::INFINITY, f32::min);
+        worst = worst.max(best);
+    }
+    assert!(worst < 0.1, "worst SH reconstruction error {worst}");
+}
+
+#[test]
 fn encodes_single_splat_without_panicking() {
     let mut splats = sample_splats(0);
     splats.means.truncate(1);

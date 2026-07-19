@@ -10,6 +10,7 @@ use std::io::{Seek, Write};
 
 use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder};
+use rayon::prelude::*;
 use zip::write::SimpleFileOptions;
 
 use super::sog_math::{
@@ -123,6 +124,218 @@ fn encode_webp(
     Ok(buf)
 }
 
+/// Centroids per row in `shN_centroids.webp`, fixed by the spec.
+const SH_CENTROIDS_PER_ROW: usize = 64;
+const SH_MAX_CLUSTERS: usize = 65_536;
+const SH_KMEANS_ITERATIONS: usize = 10;
+/// Coarse groups in the inverted-file index over centroids.
+const SH_COARSE_GROUPS: usize = 256;
+/// Coarse groups each point searches. Higher is more accurate and slower.
+const SH_COARSE_PROBES: usize = 4;
+
+fn sq_distance(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+/// Inverted-file index over centroids: coarse representatives plus the
+/// centroid ids grouped under each, in CSR form.
+struct CoarseIndex {
+    /// `groups × stride` coarse centroid vectors.
+    reps: Vec<f32>,
+    /// Start offset of each group in `members`, length `groups + 1`.
+    offsets: Vec<u32>,
+    /// Centroid ids, ordered by group.
+    members: Vec<u32>,
+}
+
+impl CoarseIndex {
+    /// Group `k` centroids under `groups` representatives sampled from them.
+    fn build(centroids: &[f32], stride: usize, groups: usize) -> Self {
+        let k = centroids.len() / stride;
+        let groups = groups.min(k).max(1);
+
+        let mut reps = vec![0.0f32; groups * stride];
+        let step = k.div_ceil(groups);
+        for g in 0..groups {
+            let src = (g * step).min(k - 1);
+            reps[g * stride..(g + 1) * stride]
+                .copy_from_slice(&centroids[src * stride..(src + 1) * stride]);
+        }
+
+        // Nearest representative per centroid. k × groups is small next to
+        // the assignment pass, so brute force is fine here.
+        let owners: Vec<u32> = (0..k)
+            .into_par_iter()
+            .map(|c| {
+                let v = &centroids[c * stride..(c + 1) * stride];
+                let mut best = 0u32;
+                let mut best_dist = f32::INFINITY;
+                for g in 0..groups {
+                    let d = sq_distance(v, &reps[g * stride..(g + 1) * stride]);
+                    if d < best_dist {
+                        best_dist = d;
+                        best = g as u32;
+                    }
+                }
+                best
+            })
+            .collect();
+
+        let mut counts = vec![0u32; groups];
+        for &g in &owners {
+            counts[g as usize] += 1;
+        }
+        let mut offsets = vec![0u32; groups + 1];
+        for g in 0..groups {
+            offsets[g + 1] = offsets[g] + counts[g];
+        }
+        let mut cursors = offsets.clone();
+        let mut members = vec![0u32; k];
+        for (c, &g) in owners.iter().enumerate() {
+            let slot = &mut cursors[g as usize];
+            members[*slot as usize] = c as u32;
+            *slot += 1;
+        }
+
+        Self {
+            reps,
+            offsets,
+            members,
+        }
+    }
+
+    fn groups(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    /// Nearest centroid to `v`, searching only the nearest `probes` groups.
+    fn nearest(&self, v: &[f32], centroids: &[f32], stride: usize, probes: usize) -> u32 {
+        let groups = self.groups();
+        let probes = probes.min(groups);
+
+        // Keep the `probes` closest groups. `probes` is tiny, so a linear
+        // insertion beats a heap.
+        let mut best_groups = [(f32::INFINITY, 0u32); SH_COARSE_PROBES];
+        for g in 0..groups {
+            let d = sq_distance(v, &self.reps[g * stride..(g + 1) * stride]);
+            if d < best_groups[probes - 1].0 {
+                let mut slot = probes - 1;
+                while slot > 0 && best_groups[slot - 1].0 > d {
+                    best_groups[slot] = best_groups[slot - 1];
+                    slot -= 1;
+                }
+                best_groups[slot] = (d, g as u32);
+            }
+        }
+
+        let mut best = 0u32;
+        let mut best_dist = f32::INFINITY;
+        for &(dist, g) in &best_groups[..probes] {
+            if !dist.is_finite() {
+                continue;
+            }
+            let start = self.offsets[g as usize] as usize;
+            let end = self.offsets[g as usize + 1] as usize;
+            for &c in &self.members[start..end] {
+                let idx = c as usize;
+                let d = sq_distance(v, &centroids[idx * stride..(idx + 1) * stride]);
+                if d < best_dist {
+                    best_dist = d;
+                    best = c;
+                }
+            }
+        }
+        best
+    }
+}
+
+/// k-means over per-splat SH coefficient vectors.
+///
+/// Returns `(labels, centroids)` where `labels[i]` indexes `centroids`, and
+/// each centroid is `stride` floats long.
+///
+/// Initialisation is a strided pick over the input rather than k-means++:
+/// with tens of thousands of clusters the seeding cost dominates the
+/// refinement, and the vectors are already Morton-adjacent by the time we
+/// get here. Iterations are capped rather than run to convergence — this
+/// runs inside an interactive export.
+///
+/// Assignment goes through a [`CoarseIndex`], so it is approximate: see the
+/// note above the constants.
+fn sh_kmeans(vectors: &[f32], stride: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
+    let n = vectors.len() / stride;
+    let k = k.min(n).max(1);
+
+    let mut centroids = vec![0.0f32; k * stride];
+    let step = n.div_ceil(k);
+    for c in 0..k {
+        let src = (c * step).min(n - 1);
+        centroids[c * stride..(c + 1) * stride]
+            .copy_from_slice(&vectors[src * stride..(src + 1) * stride]);
+    }
+
+    let mut labels = vec![0u32; n];
+
+    for _ in 0..SH_KMEANS_ITERATIONS {
+        let index = CoarseIndex::build(&centroids, stride, SH_COARSE_GROUPS);
+
+        let next: Vec<u32> = vectors
+            .par_chunks_exact(stride)
+            .map(|v| index.nearest(v, &centroids, stride, SH_COARSE_PROBES))
+            .collect();
+        let moved = next != labels;
+        labels = next;
+        if !moved {
+            break;
+        }
+
+        // Counting-sort the point ids by label, then average each cluster in
+        // parallel. Accumulating per-thread sums instead would need
+        // k × stride floats per thread — hundreds of megabytes at these
+        // cluster counts.
+        let mut counts = vec![0u32; k + 1];
+        for &c in &labels {
+            counts[c as usize + 1] += 1;
+        }
+        for c in 0..k {
+            counts[c + 1] += counts[c];
+        }
+        let starts = counts.clone();
+        let mut cursors = counts;
+        let mut sorted = vec![0u32; n];
+        for (i, &c) in labels.iter().enumerate() {
+            let slot = &mut cursors[c as usize];
+            sorted[*slot as usize] = i as u32;
+            *slot += 1;
+        }
+
+        centroids
+            .par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(c, centroid)| {
+                let start = starts[c] as usize;
+                let end = starts[c + 1] as usize;
+                if start == end {
+                    // Empty cluster keeps its previous position.
+                    return;
+                }
+                let mut sums = vec![0.0f32; stride];
+                for &i in &sorted[start..end] {
+                    let v = &vectors[i as usize * stride..(i as usize + 1) * stride];
+                    for (s, x) in sums.iter_mut().zip(v) {
+                        *s += x;
+                    }
+                }
+                let inv = 1.0 / (end - start) as f32;
+                for (out, s) in centroid.iter_mut().zip(&sums) {
+                    *out = s * inv;
+                }
+            });
+    }
+
+    (labels, centroids)
+}
+
 /// Write a bundled SOG archive.
 pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogError> {
     let count = validate(splats)? as usize;
@@ -203,8 +416,69 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
         sh0[i * 4 + 3] = to_u8(sigmoid(splats.alphas[idx]) * 255.0);
     }
 
+    // --- higher-order SH -------------------------------------------------
+    let sh_dim = dim_for_degree(splats.sh_degree);
+    let mut sh_files: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut sh_meta = None;
+    if sh_dim > 0 {
+        let stride = sh_dim * 3;
+        // Reorder the SH vectors to match the Morton ordering used above.
+        let mut ordered = vec![0.0f32; count * stride];
+        for (dst, &src) in order.iter().enumerate() {
+            ordered[dst * stride..(dst + 1) * stride]
+                .copy_from_slice(&splats.sh[src * stride..(src + 1) * stride]);
+        }
+
+        let clusters = SH_MAX_CLUSTERS.min(count);
+        let (labels, centroids) = sh_kmeans(&ordered, stride, clusters);
+        let cluster_count = centroids.len() / stride;
+
+        let sh_codebook = build_codebook(&centroids);
+
+        // Centroids: SH_CENTROIDS_PER_ROW entries per row, sh_dim pixels each.
+        let c_width = (SH_CENTROIDS_PER_ROW * sh_dim) as u32;
+        let c_height = (cluster_count.div_ceil(SH_CENTROIDS_PER_ROW)) as u32;
+        let mut centroid_px = vec![0u8; (c_width as usize) * (c_height as usize) * 3];
+        for cluster in 0..cluster_count {
+            let row = cluster / SH_CENTROIDS_PER_ROW;
+            let col = cluster % SH_CENTROIDS_PER_ROW;
+            for k in 0..sh_dim {
+                let x = col * sh_dim + k;
+                let base = (row * c_width as usize + x) * 3;
+                for c in 0..3 {
+                    centroid_px[base + c] =
+                        codebook_index(&sh_codebook, centroids[cluster * stride + k * 3 + c]);
+                }
+            }
+        }
+
+        // Labels: 16-bit split across R and G.
+        let mut label_px = vec![0u8; pixels * 3];
+        for i in 0..pixels {
+            let label = labels[i.min(count - 1)];
+            label_px[i * 3] = (label & 0xff) as u8;
+            label_px[i * 3 + 1] = ((label >> 8) & 0xff) as u8;
+        }
+
+        sh_files.push((
+            "shN_centroids.webp",
+            encode_webp(&centroid_px, c_width, c_height, ExtendedColorType::Rgb8)?,
+        ));
+        sh_files.push((
+            "shN_labels.webp",
+            encode_webp(&label_px, width, height, ExtendedColorType::Rgb8)?,
+        ));
+        sh_meta = Some(serde_json::json!({
+            "count": cluster_count,
+            "bands": splats.sh_degree,
+            // A slice, not an array: serde only serializes [T; N <= 32].
+            "codebook": &sh_codebook[..],
+            "files": ["shN_centroids.webp", "shN_labels.webp"],
+        }));
+    }
+
     // --- archive ---------------------------------------------------------
-    let meta = serde_json::json!({
+    let mut meta = serde_json::json!({
         "version": VERSION,
         "asset": { "generator": concat!("opengaussian ", env!("CARGO_PKG_VERSION")) },
         "count": count,
@@ -220,6 +494,9 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
         "quats": { "files": ["quats.webp"] },
         "sh0": { "codebook": &sh0_codebook[..], "files": ["sh0.webp"] },
     });
+    if let Some(shn) = sh_meta {
+        meta["shN"] = shn;
+    }
 
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut zip = zip::ZipWriter::new(w);
@@ -236,6 +513,11 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
     ] {
         zip.start_file(name, options)?;
         zip.write_all(&encode_webp(data, width, height, ExtendedColorType::Rgba8)?)?;
+    }
+
+    for (name, data) in &sh_files {
+        zip.start_file(*name, options)?;
+        zip.write_all(data)?;
     }
 
     zip.finish()?;
