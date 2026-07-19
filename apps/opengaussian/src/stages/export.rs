@@ -5,7 +5,6 @@ use libadwaita as adw;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use glib::clone;
-use og_io::spz::write_spz;
 use og_train::SplatView;
 use std::cell::{Cell, RefCell};
 use std::io::Write as _;
@@ -15,6 +14,8 @@ use std::path::{Path, PathBuf};
 enum Format {
     Ply,
     Spz,
+    Sog,
+    Gltf,
 }
 
 impl Format {
@@ -22,12 +23,22 @@ impl Format {
         match self {
             Format::Ply => "ply",
             Format::Spz => "spz",
+            Format::Sog => "sog",
+            Format::Gltf => "glb",
+        }
+    }
+
+    fn filter_name(self) -> &'static str {
+        match self {
+            Format::Ply => "PLY splats",
+            Format::Spz => "SPZ splats",
+            Format::Sog => "SOG splats",
+            Format::Gltf => "glTF binary",
         }
     }
 }
 
-const FORMATS_LIVE: [&str; 2] = ["PLY — universal", "SPZ — compact"];
-const FORMATS_CHECKPOINT: [&str; 1] = ["PLY — universal"];
+const FORMATS: &[&str] = &["PLY", "SPZ", "SOG", "glTF (provisional)"];
 
 mod imp {
     use super::*;
@@ -43,7 +54,6 @@ mod imp {
         pub btn_spinner: adw::Spinner,
         pub btn_label: gtk::Label,
         pub exporting: Cell<bool>,
-        pub spz_offered: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -66,7 +76,7 @@ mod imp {
 
             self.format_row.set_title("Format");
             self.format_row
-                .set_model(Some(&gtk::StringList::new(&FORMATS_LIVE)));
+                .set_model(Some(&gtk::StringList::new(FORMATS)));
 
             self.source_row.set_title("Source");
             self.source_row.add_css_class("property");
@@ -224,33 +234,29 @@ impl ExportPanel {
             return;
         }
 
-        if imp.spz_offered.get() != session_alive || imp.format_row.model().is_none() {
-            let entries: &[&str] = if session_alive {
-                &FORMATS_LIVE
-            } else {
-                &FORMATS_CHECKPOINT
-            };
+        if imp.format_row.model().is_none() {
             imp.format_row
-                .set_model(Some(&gtk::StringList::new(entries)));
+                .set_model(Some(&gtk::StringList::new(FORMATS)));
             imp.format_row.set_selected(0);
-            imp.spz_offered.set(session_alive);
         }
-        if session_alive {
-            imp.format_row.set_tooltip_text(None);
-            imp.source_row
-                .set_subtitle(&format!("Live training session (iteration {last_iter})"));
+        imp.format_row.set_tooltip_text(Some(
+            "glTF uses KHR_gaussian_splatting, a release candidate that may \
+             change before ratification",
+        ));
+        let subtitle = if session_alive {
+            format!("Live training session (iteration {last_iter})")
         } else {
-            imp.format_row
-                .set_tooltip_text(Some("SPZ export needs an in-session training run"));
-            imp.source_row
-                .set_subtitle("Newest saved checkpoint (the app was restarted since training)");
-        }
+            "Newest saved checkpoint".to_owned()
+        };
+        imp.source_row.set_subtitle(&subtitle);
         imp.state_stack.set_visible_child_name("ready");
     }
 
     fn selected_format(&self) -> Format {
         match self.imp().format_row.selected() {
-            1 if self.imp().spz_offered.get() => Format::Spz,
+            1 => Format::Spz,
+            2 => Format::Sog,
+            3 => Format::Gltf,
             _ => Format::Ply,
         }
     }
@@ -265,10 +271,7 @@ impl ExportPanel {
         let suggested = suggested_file_name(&project.borrow().meta.name, format.extension());
 
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some(match format {
-            Format::Ply => "PLY splats",
-            Format::Spz => "SPZ splats",
-        }));
+        filter.set_name(Some(format.filter_name()));
         filter.add_suffix(format.extension());
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);
@@ -299,6 +302,7 @@ impl ExportPanel {
             .as_ref()
             .map(og_train::TrainSession::splats);
         let edited = win.cleanup_export_splats();
+        let device = win.viewport().burn_device();
 
         let imp = self.imp();
         imp.exporting.set(true);
@@ -310,7 +314,8 @@ impl ExportPanel {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
         let job_path = path.clone();
         crate::runtime().spawn(async move {
-            let _ = tx.send(run_export(format, view, edited, checkpoints_dir, job_path).await);
+            let _ =
+                tx.send(run_export(format, view, edited, device, checkpoints_dir, job_path).await);
         });
 
         let weak = self.downgrade();
@@ -380,60 +385,89 @@ async fn run_export(
     format: Format,
     view: Option<SplatView>,
     edited: Option<og_train::Splats>,
+    device: Option<burn_wgpu::WgpuDevice>,
     checkpoints_dir: PathBuf,
     path: PathBuf,
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
 
     let live = view.as_ref().is_some_and(|v| !v.is_empty());
-    match format {
-        Format::Ply if edited.is_some() => {
-            og_train::export_ply_splats(edited.expect("checked above"), &path).await
-        }
-        Format::Ply if live => {
-            og_train::export_ply_from(view.as_ref().expect("live implies Some"), &path).await
-        }
-        Format::Ply => {
+
+    // PLY from an unedited checkpoint stays a file copy: decoding and
+    // re-encoding a PLY we already have on disk would only lose precision.
+    if format == Format::Ply && edited.is_none() && !live {
+        let newest = tokio::task::spawn_blocking(move || newest_checkpoint(&checkpoints_dir))
+            .await
+            .context("checkpoint scan task failed")?
+            .context("no checkpoint found — run training again")?;
+        create_parent(&path).await?;
+        tokio::fs::copy(&newest, &path)
+            .await
+            .with_context(|| format!("copying {} to {}", newest.display(), path.display()))?;
+        return Ok(());
+    }
+
+    if format == Format::Ply {
+        create_parent(&path).await?;
+        return match edited {
+            Some(splats) => og_train::export_ply_splats(splats, &path).await,
+            None => {
+                og_train::export_ply_from(view.as_ref().expect("live implies Some"), &path).await
+            }
+        };
+    }
+
+    let raw = match edited {
+        Some(splats) => og_train::read_splats(splats).await?,
+        None if live => og_train::read_splats_from(view.as_ref().expect("live implies Some"))
+            .await
+            .context("no splats available to export yet")?,
+        None => {
+            let device = device.context("Viewer is still starting up — try again in a moment")?;
             let newest = tokio::task::spawn_blocking(move || newest_checkpoint(&checkpoints_dir))
                 .await
                 .context("checkpoint scan task failed")?
                 .context("no checkpoint found — run training again")?;
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .with_context(|| format!("creating {}", parent.display()))?;
+            og_train::read_splats_from_checkpoint(&newest, device).await?
+        }
+    };
+
+    create_parent(&path).await?;
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        // Write beside the target and rename, so a failure never leaves a
+        // half-written file where the user asked for their export.
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(dir)
+            .with_context(|| format!("creating a temporary file in {}", dir.display()))?;
+        match format {
+            Format::Spz => {
+                og_io::export::spz::write_spz(&mut temp, &raw).context("encoding SPZ")?;
             }
-            tokio::fs::copy(&newest, &path)
-                .await
-                .with_context(|| format!("copying {} to {}", newest.display(), path.display()))?;
-            Ok(())
+            Format::Sog => {
+                og_io::export::sog::write_sog(&mut temp, &raw).context("encoding SOG")?;
+            }
+            Format::Gltf => {
+                og_io::export::gltf::write_glb(&mut temp, &raw).context("encoding glTF")?;
+            }
+            Format::Ply => unreachable!("PLY is handled above"),
         }
-        Format::Spz => {
-            let raw = match edited {
-                Some(splats) => og_train::read_splats(splats).await?,
-                None => {
-                    let view = view.context("SPZ export needs an in-session training run")?;
-                    og_train::read_splats_from(&view)
-                        .await
-                        .context("no splats available to export yet")?
-                }
-            };
-            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .with_context(|| format!("creating {}", parent.display()))?;
-                }
-                let file = std::fs::File::create(&path)
-                    .with_context(|| format!("creating {}", path.display()))?;
-                let mut writer = std::io::BufWriter::new(file);
-                write_spz(&mut writer, &raw).context("encoding SPZ")?;
-                writer.flush().context("flushing SPZ file")?;
-                Ok(())
-            })
+        temp.flush().context("flushing export")?;
+        temp.persist(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    })
+    .await
+    .context("export write task failed")?
+}
+
+async fn create_parent(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
             .await
-            .context("SPZ write task failed")?
-        }
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
+    Ok(())
 }
 
 fn suggested_file_name(project_name: &str, extension: &str) -> String {

@@ -26,7 +26,11 @@ og-io = { path = "../crates/og-io" }
 og-sfm = { path = "../crates/og-sfm" }
 og-train = { path = "../crates/og-train" }
 og-viewer = { path = "../crates/og-viewer" }
+# Checkpoint decoding needs a burn device; SOG assertions read the archive.
+burn-wgpu = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing-subscriber = { workspace = true }
+zip = { workspace = true }

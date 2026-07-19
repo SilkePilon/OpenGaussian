@@ -23,8 +23,11 @@ The whole pipeline runs locally, driven from a four-stage workflow:
 3. **Train** — a 3D Gaussian splat is trained on the GPU via [brush]
    (burn/wgpu — works on any Vulkan-capable GPU, no CUDA required), with a
    live splat preview, PSNR/SSIM metrics, and pause/resume/stop control.
-4. **Export** — save the result as standard binary **PLY** or compact
-   **[SPZ]**, loadable in the wide ecosystem of Gaussian-splat viewers.
+4. **Export** — save the result as standard binary **PLY**, compact **[SPZ]**,
+   **[SOG]** (roughly 20x smaller than PLY, loads in PlayCanvas and SuperSplat),
+   or **[glTF]** with the `KHR_gaussian_splatting` extension. The glTF
+   extension is a Khronos release candidate and may change before
+   ratification.
 
 Everything is a plain directory on disk (`project.json`, `images/`,
 `sparse/`, `checkpoints/`), so intermediate results are inspectable and
@@ -34,6 +37,8 @@ reusable with other 3DGS tooling.
 [GLOMAP]: https://github.com/colmap/glomap
 [brush]: https://github.com/ArthurBrussee/brush
 [SPZ]: https://github.com/nianticlabs/spz
+[SOG]: https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/
+[glTF]: https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_gaussian_splatting
 
 ## Install / build
 
@@ -62,8 +67,9 @@ cargo run --release
 4. **Train**: start training and watch the splat take shape in the live
    preview. The defaults (30k steps) give good quality; a few thousand
    steps is enough for a rough preview. PSNR/SSIM curves show convergence.
-5. **Export**: save as PLY (interoperable, big) or SPZ (compressed) and
-   drop the file into any splat viewer.
+5. **Export**: save as PLY (interoperable, big), SPZ (compressed), SOG
+   (smallest, web-friendly), or provisional glTF, and drop the file into a
+   splat viewer that supports the format.
 
 ## Roadmap
 
