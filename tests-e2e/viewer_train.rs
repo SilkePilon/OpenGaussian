@@ -92,6 +92,8 @@ async fn training_and_viewer_progress_concurrently() {
             };
             let scene = SceneInput {
                 grade: Default::default(),
+                effects: &[],
+                splat_context: Default::default(),
                 splats: Some(&splats),
                 points: &points,
                 frusta: &frusta,

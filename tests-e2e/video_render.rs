@@ -154,6 +154,8 @@ async fn a_camera_move_renders_to_a_video_file() {
         let frame = viewer
             .render_scene(
                 SceneInput {
+                    effects: &[],
+                    splat_context: Default::default(),
                     splats: Some(&splats),
                     points: &[],
                     frusta: &[],
