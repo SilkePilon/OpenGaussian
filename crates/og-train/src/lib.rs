@@ -8,7 +8,7 @@ pub use brush_render::Splats;
 pub use og_io::export::SplatBuffers as RawSplats;
 pub use session::{
     TrainEvent, TrainSession, export_ply_from, export_ply_splats, read_splats, read_splats_from,
-    splat_means,
+    read_splats_from_checkpoint, splat_means,
 };
 pub use settings::{TrainSettings, apply_settings};
 

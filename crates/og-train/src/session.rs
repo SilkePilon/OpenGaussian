@@ -146,6 +146,33 @@ pub async fn read_splats_from(view: &SplatView) -> Option<RawSplats> {
     }
 }
 
+/// Decode a checkpoint PLY back into CPU-side splat buffers.
+///
+/// Routes through `into_splats` and the existing GPU readback rather than
+/// reading `SplatData`'s vectors directly: its quaternion component order
+/// and SH coefficient layout are brush-internal, and going through the same
+/// path the live session uses guarantees both produce identical
+/// `RawSplats`.
+pub async fn read_splats_from_checkpoint(
+    path: &Path,
+    device: burn_wgpu::WgpuDevice,
+) -> anyhow::Result<RawSplats> {
+    use brush_render::gaussian_splats::SplatRenderMode;
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("opening {}", path.display()))?;
+    let message = brush_serde::load_splat_from_ply(file, None)
+        .await
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let splats = message
+        .data
+        .into_splats(&device.into(), SplatRenderMode::Default);
+    read_splats(splats)
+        .await
+        .with_context(|| format!("reading back splats from {}", path.display()))
+}
+
 impl Drop for TrainSession {
     fn drop(&mut self) {
         self.cancel.cancel();

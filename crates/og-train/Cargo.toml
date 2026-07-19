@@ -11,6 +11,7 @@ brush-process = { workspace = true }
 brush-render = { workspace = true }
 brush-serde = { workspace = true }
 burn = { workspace = true }
+burn-wgpu = { workspace = true }
 glam = { workspace = true }
 og-io = { path = "../og-io" }
 tokio = { workspace = true }
@@ -19,5 +20,4 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-burn-wgpu = { workspace = true }
 tempfile = { workspace = true }
