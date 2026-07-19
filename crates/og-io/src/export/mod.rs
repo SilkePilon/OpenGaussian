@@ -3,6 +3,7 @@
 //! Every writer here consumes [`SplatBuffers`], the CPU-side splat
 //! representation read back from a training session or a checkpoint.
 
+mod sog_math;
 pub mod spz;
 
 /// Splat attributes in brush's training parameterization.
