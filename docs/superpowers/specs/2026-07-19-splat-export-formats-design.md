@@ -187,17 +187,37 @@ compressed and deflating it wastes time for no size win.
 
 ### Performance
 
-The k-means pass is the one real cost: 65536 clusters over a million-splat
-scene is not free.
+The k-means pass is the one real cost, and a plain Lloyd loop does not
+survive contact with real scenes. Assignment is `n × k × stride` per
+iteration; at a million splats, 65536 clusters and stride 45 that is
+2.9×10¹² multiply-adds per iteration. A single-threaded attempt at 16384
+clusters ran past ten minutes without completing one run. The reference
+implementation (`@playcanvas/splat-transform`) sidesteps this with WGSL
+compute kernels (`lib/gpu/gpu-kmeans`).
 
-- Cluster count adapts as `min(65536, count)`.
-- Iteration count is capped rather than run to convergence.
-- The encoder accepts a progress callback so the Export stage reports
-  progress instead of freezing on an indeterminate spinner.
+We stay on the CPU using an inverted-file index plus `rayon`:
 
-Encoding time is measured on a representative scene during implementation.
-If a capped single-threaded pass is still too slow to feel responsive,
-`rayon` is the escape hatch — but it is not a day-one dependency.
+- The centroids are themselves grouped under `SH_COARSE_GROUPS` (256)
+  representatives. A point computes 256 coarse distances, then scans only
+  the `SH_COARSE_PROBES` (4) nearest groups — roughly 1300 distance
+  computations instead of 65536.
+- Assignment runs across cores with `rayon`.
+- The update step counting-sorts point ids by label and averages clusters in
+  parallel. Per-thread sum buffers would need `k × stride` floats each —
+  hundreds of megabytes at these cluster counts.
+- Cluster count adapts as `min(65536, count)`; iterations are capped rather
+  than run to convergence.
+
+This makes assignment **approximate**: a point can miss its true nearest
+centroid when that centroid falls in an unprobed group. Acceptable here —
+Lloyd's is already a heuristic, initial centroids are a strided sample
+rather than k-means++, and the output is a lossy palette. Two tests bound
+the consequences: `sh_palette_approximates_input` caps reconstruction error,
+and `ivf_assignment_matches_brute_force` requires the approximate assignment
+to agree with exhaustive search on the large majority of points at a cluster
+count where brute force is still cheap.
+
+`rayon` becomes a workspace dependency for this.
 
 ## glTF encoder
 

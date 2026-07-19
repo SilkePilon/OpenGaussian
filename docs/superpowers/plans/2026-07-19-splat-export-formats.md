@@ -1106,6 +1106,67 @@ fn emits_sh_palette_for_higher_degrees() {
     }
 }
 
+/// The IVF index makes assignment approximate. At a cluster count small
+/// enough for brute force to be cheap, the two should agree on nearly every
+/// point — this is the guard against a tuning change quietly degrading the
+/// palette.
+#[test]
+fn ivf_assignment_matches_brute_force() {
+    let splats = sample_splats(3);
+    let archive = write_to_vec(&splats);
+    let m = meta(&archive);
+    let coeffs = 15usize;
+
+    let codebook: Vec<f32> = m["shN"]["codebook"]
+        .as_array()
+        .expect("cb")
+        .iter()
+        .map(|v| v.as_f64().expect("float") as f32)
+        .collect();
+    let centroids_img = decode_webp(&read_entry(&archive, "shN_centroids.webp"));
+    let labels_img = decode_webp(&read_entry(&archive, "shN_labels.webp"));
+    let cluster_count = m["shN"]["count"].as_u64().expect("count") as usize;
+
+    let centroid_vec = |cluster: usize| -> Vec<f32> {
+        let (cx, cy) = ((cluster % 64) as u32, (cluster / 64) as u32);
+        let mut v = vec![0.0f32; coeffs * 3];
+        for k in 0..coeffs {
+            let p = centroids_img.get_pixel(cx * coeffs as u32 + k as u32, cy);
+            for c in 0..3 {
+                v[k * 3 + c] = codebook[p[c] as usize];
+            }
+        }
+        v
+    };
+    let all: Vec<Vec<f32>> = (0..cluster_count).map(centroid_vec).collect();
+
+    let lw = labels_img.width() as usize;
+    let mut agreements = 0usize;
+    let total = splats.means.len();
+    for i in 0..total {
+        let px = labels_img.get_pixel((i % lw) as u32, (i / lw) as u32);
+        let chosen = (px[0] as u32 | ((px[1] as u32) << 8)) as usize;
+
+        // Splats are Morton-reordered, so compare distances rather than
+        // assuming source index i maps to texel i: the chosen centroid must
+        // be the nearest, or near-nearest, to *some* source vector.
+        let src = &splats.sh[i * coeffs * 3..(i + 1) * coeffs * 3];
+        let dist = |v: &Vec<f32>| -> f32 {
+            src.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum()
+        };
+        let chosen_dist = dist(&all[chosen]);
+        let best_dist = all.iter().map(dist).fold(f32::INFINITY, f32::min);
+        if chosen_dist <= best_dist + 1e-3 {
+            agreements += 1;
+        }
+    }
+    // Quantization through the codebook blurs exact ties, so allow a margin.
+    assert!(
+        agreements * 10 >= total * 7,
+        "IVF agreed with brute force on only {agreements}/{total} points"
+    );
+}
+
 #[test]
 fn sh_palette_approximates_input() {
     let splats = sample_splats(3);
@@ -1166,6 +1227,39 @@ Expected: FAIL — `emits_sh_palette_for_higher_degrees` panics with
 
 - [ ] **Step 3: Write the implementation**
 
+**Why this is not a plain k-means loop.** The obvious implementation —
+compare every point against every centroid — is `n × k × stride` per
+iteration. At a million splats, 65536 clusters and stride 45 that is
+2.9×10¹² multiply-adds per iteration, and a single-threaded attempt ran
+past ten minutes at 16384 clusters without finishing. The reference
+implementation (`@playcanvas/splat-transform`) solves this with WGSL compute
+kernels; we solve it on the CPU with an inverted-file index plus rayon.
+
+The idea: cluster the *centroids* into `coarse` groups, then a point only
+searches the few nearest groups instead of all `k` centroids. Assignment
+drops from `k` distance computations per point to roughly
+`coarse + probes × (k / coarse)`. At `k = 65536`, `coarse = 256`,
+`probes = 4` that is about 1300 instead of 65536 — a ~50x reduction, before
+rayon spreads it across cores.
+
+This makes assignment approximate: a point can miss its true nearest
+centroid when that centroid sits in an unprobed group. That is acceptable
+here — Lloyd's algorithm is already a heuristic, the initial centroids are
+a strided sample rather than k-means++, and the output is a lossy palette
+whose error the tests bound directly.
+
+Add `rayon` to the root `Cargo.toml` `[workspace.dependencies]`:
+
+```toml
+rayon = "1"
+```
+
+and to `crates/og-io/Cargo.toml` `[dependencies]`:
+
+```toml
+rayon = { workspace = true }
+```
+
 Add to `crates/og-io/src/export/sog.rs`, above `pub fn write_sog`:
 
 ```rust
@@ -1173,6 +1267,126 @@ Add to `crates/og-io/src/export/sog.rs`, above `pub fn write_sog`:
 const SH_CENTROIDS_PER_ROW: usize = 64;
 const SH_MAX_CLUSTERS: usize = 65_536;
 const SH_KMEANS_ITERATIONS: usize = 10;
+/// Coarse groups in the inverted-file index over centroids.
+const SH_COARSE_GROUPS: usize = 256;
+/// Coarse groups each point searches. Higher is more accurate and slower.
+const SH_COARSE_PROBES: usize = 4;
+
+fn sq_distance(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+/// Inverted-file index over centroids: coarse representatives plus the
+/// centroid ids grouped under each, in CSR form.
+struct CoarseIndex {
+    /// `groups × stride` coarse centroid vectors.
+    reps: Vec<f32>,
+    /// Start offset of each group in `members`, length `groups + 1`.
+    offsets: Vec<u32>,
+    /// Centroid ids, ordered by group.
+    members: Vec<u32>,
+}
+
+impl CoarseIndex {
+    /// Group `k` centroids under `groups` representatives sampled from them.
+    fn build(centroids: &[f32], stride: usize, groups: usize) -> Self {
+        let k = centroids.len() / stride;
+        let groups = groups.min(k).max(1);
+
+        let mut reps = vec![0.0f32; groups * stride];
+        let step = k.div_ceil(groups);
+        for g in 0..groups {
+            let src = (g * step).min(k - 1);
+            reps[g * stride..(g + 1) * stride]
+                .copy_from_slice(&centroids[src * stride..(src + 1) * stride]);
+        }
+
+        // Nearest representative per centroid. k × groups is small next to
+        // the assignment pass, so brute force is fine here.
+        let owners: Vec<u32> = (0..k)
+            .into_par_iter()
+            .map(|c| {
+                let v = &centroids[c * stride..(c + 1) * stride];
+                let mut best = 0u32;
+                let mut best_dist = f32::INFINITY;
+                for g in 0..groups {
+                    let d = sq_distance(v, &reps[g * stride..(g + 1) * stride]);
+                    if d < best_dist {
+                        best_dist = d;
+                        best = g as u32;
+                    }
+                }
+                best
+            })
+            .collect();
+
+        let mut counts = vec![0u32; groups];
+        for &g in &owners {
+            counts[g as usize] += 1;
+        }
+        let mut offsets = vec![0u32; groups + 1];
+        for g in 0..groups {
+            offsets[g + 1] = offsets[g] + counts[g];
+        }
+        let mut cursors = offsets.clone();
+        let mut members = vec![0u32; k];
+        for (c, &g) in owners.iter().enumerate() {
+            let slot = &mut cursors[g as usize];
+            members[*slot as usize] = c as u32;
+            *slot += 1;
+        }
+
+        Self {
+            reps,
+            offsets,
+            members,
+        }
+    }
+
+    fn groups(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    /// Nearest centroid to `v`, searching only the nearest `probes` groups.
+    fn nearest(&self, v: &[f32], centroids: &[f32], stride: usize, probes: usize) -> u32 {
+        let groups = self.groups();
+        let probes = probes.min(groups);
+
+        // Keep the `probes` closest groups. `probes` is tiny, so a linear
+        // insertion beats a heap.
+        let mut best_groups = [(f32::INFINITY, 0u32); SH_COARSE_PROBES];
+        for g in 0..groups {
+            let d = sq_distance(v, &self.reps[g * stride..(g + 1) * stride]);
+            if d < best_groups[probes - 1].0 {
+                let mut slot = probes - 1;
+                while slot > 0 && best_groups[slot - 1].0 > d {
+                    best_groups[slot] = best_groups[slot - 1];
+                    slot -= 1;
+                }
+                best_groups[slot] = (d, g as u32);
+            }
+        }
+
+        let mut best = 0u32;
+        let mut best_dist = f32::INFINITY;
+        for &(dist, g) in &best_groups[..probes] {
+            if !dist.is_finite() {
+                continue;
+            }
+            let start = self.offsets[g as usize] as usize;
+            let end = self.offsets[g as usize + 1] as usize;
+            for &c in &self.members[start..end] {
+                let idx = c as usize;
+                let d = sq_distance(v, &centroids[idx * stride..(idx + 1) * stride]);
+                if d < best_dist {
+                    best_dist = d;
+                    best = c;
+                }
+            }
+        }
+        best
+    }
+}
 
 /// k-means over per-splat SH coefficient vectors.
 ///
@@ -1184,6 +1398,9 @@ const SH_KMEANS_ITERATIONS: usize = 10;
 /// refinement, and the vectors are already Morton-adjacent by the time we
 /// get here. Iterations are capped rather than run to convergence — this
 /// runs inside an interactive export.
+///
+/// Assignment goes through a [`CoarseIndex`], so it is approximate: see the
+/// note above the constants.
 fn sh_kmeans(vectors: &[f32], stride: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
     let n = vectors.len() / stride;
     let k = k.min(n).max(1);
@@ -1197,60 +1414,73 @@ fn sh_kmeans(vectors: &[f32], stride: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
     }
 
     let mut labels = vec![0u32; n];
-    let mut sums = vec![0.0f32; k * stride];
-    let mut counts = vec![0u32; k];
 
     for _ in 0..SH_KMEANS_ITERATIONS {
-        let mut moved = false;
-        for i in 0..n {
-            let v = &vectors[i * stride..(i + 1) * stride];
-            let mut best = 0usize;
-            let mut best_dist = f32::INFINITY;
-            for c in 0..k {
-                let centroid = &centroids[c * stride..(c + 1) * stride];
-                let mut dist = 0.0f32;
-                for (a, b) in v.iter().zip(centroid) {
-                    dist += (a - b) * (a - b);
-                    if dist >= best_dist {
-                        break;
-                    }
-                }
-                if dist < best_dist {
-                    best_dist = dist;
-                    best = c;
-                }
-            }
-            if labels[i] != best as u32 {
-                labels[i] = best as u32;
-                moved = true;
-            }
-        }
+        let index = CoarseIndex::build(&centroids, stride, SH_COARSE_GROUPS);
+
+        let next: Vec<u32> = vectors
+            .par_chunks_exact(stride)
+            .map(|v| index.nearest(v, &centroids, stride, SH_COARSE_PROBES))
+            .collect();
+        let moved = next != labels;
+        labels = next;
         if !moved {
             break;
         }
 
-        sums.fill(0.0);
-        counts.fill(0);
-        for i in 0..n {
-            let c = labels[i] as usize;
-            counts[c] += 1;
-            for j in 0..stride {
-                sums[c * stride + j] += vectors[i * stride + j];
-            }
+        // Counting-sort the point ids by label, then average each cluster in
+        // parallel. Accumulating per-thread sums instead would need
+        // k × stride floats per thread — hundreds of megabytes at these
+        // cluster counts.
+        let mut counts = vec![0u32; k + 1];
+        for &c in &labels {
+            counts[c as usize + 1] += 1;
         }
         for c in 0..k {
-            if counts[c] == 0 {
-                continue;
-            }
-            let inv = 1.0 / counts[c] as f32;
-            for j in 0..stride {
-                centroids[c * stride + j] = sums[c * stride + j] * inv;
-            }
+            counts[c + 1] += counts[c];
         }
+        let starts = counts.clone();
+        let mut cursors = counts;
+        let mut sorted = vec![0u32; n];
+        for (i, &c) in labels.iter().enumerate() {
+            let slot = &mut cursors[c as usize];
+            sorted[*slot as usize] = i as u32;
+            *slot += 1;
+        }
+
+        centroids
+            .par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(c, centroid)| {
+                let start = starts[c] as usize;
+                let end = starts[c + 1] as usize;
+                if start == end {
+                    // Empty cluster keeps its previous position.
+                    return;
+                }
+                let mut sums = vec![0.0f32; stride];
+                for &i in &sorted[start..end] {
+                    let v = &vectors[i as usize * stride..(i as usize + 1) * stride];
+                    for (s, x) in sums.iter_mut().zip(v) {
+                        *s += x;
+                    }
+                }
+                let inv = 1.0 / (end - start) as f32;
+                for (out, s) in centroid.iter_mut().zip(&sums) {
+                    *out = s * inv;
+                }
+            });
     }
 
     (labels, centroids)
 }
+```
+
+Add the rayon prelude import at the top of `sog.rs`, beside the existing
+`use` lines:
+
+```rust
+use rayon::prelude::*;
 ```
 
 Then, inside `write_sog`, insert this block immediately before the
@@ -1358,7 +1588,7 @@ after the existing texture-writing `for` loop and before `zip.finish()?`:
 cargo test -p og-io --test export_sog
 ```
 
-Expected: PASS, 9 tests.
+Expected: PASS, 10 tests.
 
 - [ ] **Step 5: Measure encoding time on a realistic scene**
 
@@ -1399,9 +1629,22 @@ Run it in release mode:
 cargo test -p og-io --release --test export_sog -- --ignored --nocapture time_large_scene
 ```
 
-Expected: a printed duration. If it exceeds roughly 10 seconds, lower
-`SH_MAX_CLUSTERS` in `sog.rs` to `16_384`, re-run, and record both the
-measured durations and the final constant in the commit message.
+Expected: a printed duration in the tens of seconds. The brute-force
+version this replaced never finished a single 16384-cluster iteration in
+ten minutes, so any completed run is already the win; the question is
+whether it is tolerable inside an interactive export.
+
+Tuning, in this order, if it is too slow:
+
+1. Lower `SH_COARSE_PROBES` to `2` — halves assignment work, costs accuracy.
+2. Raise `SH_COARSE_GROUPS` to `512` — smaller groups mean fewer centroids
+   scanned per probe, but more coarse distances per point.
+3. Lower `SH_MAX_CLUSTERS` to `16_384`.
+
+Re-run after each change and record every measurement, plus the final
+constants, in the commit message. Re-run `sh_palette_approximates_input`
+and `ivf_assignment_matches_brute_force` after any tuning — they are what
+stops a speed win from silently becoming a quality loss.
 
 Delete `time_large_scene` before committing — the committed suite must stay
 fast.
