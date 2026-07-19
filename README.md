@@ -16,9 +16,11 @@ The whole pipeline runs locally, driven from a four-stage workflow:
 1. **Import** — bring in a folder of photos, or a video: frames are
    extracted with GStreamer and scored for sharpness so blurry frames are
    dropped automatically.
-2. **Poses** — camera poses are recovered with bundled [COLMAP] (features +
-   matching) and [GLOMAP] (global mapping) builds, with live progress and
-   logs in the app. No system-wide installs needed
+2. **Poses** — camera poses are recovered with a bundled [COLMAP] build:
+   feature extraction, matching, then the global mapper (the former GLOMAP
+   pipeline, merged into COLMAP 4.0 when the standalone tool was retired),
+   with live progress, per-phase stats and logs in the app. No system-wide
+   installs needed
    (`scripts/fetch-sfm.sh` fetches CPU builds into `vendor/`).
 3. **Train** — a 3D Gaussian splat is trained on the GPU via [brush]
    (burn/wgpu — works on any Vulkan-capable GPU, no CUDA required), with a
@@ -30,12 +32,25 @@ The whole pipeline runs locally, driven from a four-stage workflow:
    yet been opened in a third-party viewer, and the glTF extension is a
    Khronos release candidate that may change before ratification.
 
+Once a model is trained, the 3D view also does the finishing work:
+
+- **Camera animation** — fly to a view, drop a keyframe, repeat. Keys are
+  interpolated with a Catmull-Rom spline (adjustable smoothness, with
+  ease in/out), and the move plays back live in the viewport.
+- **Colour grading** — exposure, contrast, saturation, white balance,
+  shadow/midtone/highlight wheels, an ACES tone-map toggle and a background
+  colour. The grade is applied by the same shader that draws the viewport,
+  so what you see is what renders.
+- **Video export** — render the move to MP4 (H.264 or H.265), WebM (VP9) or
+  a PNG sequence with alpha. Video encoding shells out to `ffmpeg`; the PNG
+  sequence needs nothing but OpenGaussian, and formats your ffmpeg cannot
+  write are greyed out rather than failing mid-render.
+
 Everything is a plain directory on disk (`project.json`, `images/`,
-`sparse/`, `checkpoints/`), so intermediate results are inspectable and
+`sparse/`, `checkpoints/`, `camera.json`), so intermediate results are inspectable and
 reusable with other 3DGS tooling.
 
 [COLMAP]: https://colmap.github.io
-[GLOMAP]: https://github.com/colmap/glomap
 [brush]: https://github.com/ArthurBrussee/brush
 [SPZ]: https://github.com/nianticlabs/spz
 [SOG]: https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/
@@ -51,7 +66,7 @@ the full prerequisite list and troubleshooting. In short:
 ```sh
 git clone https://github.com/silkepilon/OpenGaussian
 cd OpenGaussian
-scripts/fetch-sfm.sh        # bundled COLMAP + GLOMAP into vendor/sfm
+scripts/fetch-sfm.sh        # bundled COLMAP 4.1+ into vendor/sfm
 cargo run --release
 ```
 
@@ -96,9 +111,9 @@ OpenGaussian is free software, licensed under the
 It stands on:
 
 - [brush] — Gaussian-splat training/rendering, **Apache-2.0**;
-- [COLMAP] — feature extraction & matching, **new BSD (BSD-3-Clause)**;
-- [GLOMAP] — global structure-from-motion, **BSD-3-Clause**.
+- [COLMAP] — feature extraction, matching & global mapping, **new BSD
+  (BSD-3-Clause)**.
 
-COLMAP and GLOMAP are not linked in; they are separate executables invoked
-as subprocesses (fetched by `scripts/fetch-sfm.sh`, not distributed with
-this repository).
+COLMAP is not linked in; it is a separate executable invoked as a
+subprocess (fetched by `scripts/fetch-sfm.sh`, not distributed with this
+repository).

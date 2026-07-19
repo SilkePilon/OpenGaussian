@@ -1,11 +1,3 @@
-//! SOG version 2 writer.
-//!
-//! Spec: <https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/>
-//! consulted 2026-07-19.
-//!
-//! A bundled `.sog` is a ZIP of `meta.json` plus lossless WebP textures.
-//! Entries are stored rather than deflated: WebP is already compressed.
-
 use std::io::{Seek, Write};
 
 use image::codecs::webp::WebPEncoder;
@@ -82,7 +74,6 @@ fn validate(splats: &SplatBuffers) -> Result<u32, SogError> {
     u32::try_from(n).map_err(|_| SogError::TooManySplats(n))
 }
 
-/// Splat indices in Morton order over the scene bounding box.
 fn morton_order(means: &[[f32; 3]]) -> Vec<usize> {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
@@ -124,38 +115,16 @@ fn encode_webp(
     Ok(buf)
 }
 
-/// Centroids per row in `shN_centroids.webp`, fixed by the spec.
 const SH_CENTROIDS_PER_ROW: usize = 64;
 const SH_MAX_CLUSTERS: usize = 65_536;
 const SH_KMEANS_ITERATIONS: usize = 10;
-/// Coarse groups in the inverted-file index over centroids.
 const SH_COARSE_GROUPS: usize = 256;
-/// Coarse groups each point searches. Higher is more accurate and slower.
 const SH_COARSE_PROBES: usize = 4;
 
-/// SH palette size for a scene of `count` splats.
-///
-/// This mirrors splat-transform's `write-sog.ts`, which sizes the palette as
-///
-/// ```text
-/// Math.min(64, 2 ** Math.floor(Math.log2(numRows / 1024))) * 1024
-/// ```
-///
-/// — the largest power of two not exceeding the splat count, capped at
-/// [`SH_MAX_CLUSTERS`]. Note that it does *not* floor at 1024: below that the
-/// exponent goes negative and the palette keeps halving, so a 500-splat scene
-/// gets 256 centroids and a 3-splat scene gets 2.
-///
-/// The obvious-looking `SH_MAX_CLUSTERS.min(count)` is what this replaced, and
-/// it is a trap: under 65536 splats it hands out one cluster per splat, the
-/// k-means becomes a no-op, every centroid is a verbatim copy of its own splat
-/// and `shN_centroids.webp` grows to roughly the raw SH payload — which is the
-/// entire thing the format exists to avoid.
 fn sh_palette_size(count: usize) -> usize {
     if count == 0 {
         return 0;
     }
-    // Highest power of two <= count. Exact, unlike a float log2.
     let pow2 = 1usize << (usize::BITS - 1 - count.leading_zeros());
     pow2.min(SH_MAX_CLUSTERS)
 }
@@ -164,19 +133,13 @@ fn sq_distance(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
 }
 
-/// Inverted-file index over centroids: coarse representatives plus the
-/// centroid ids grouped under each, in CSR form.
 struct CoarseIndex {
-    /// `groups × stride` coarse centroid vectors.
     reps: Vec<f32>,
-    /// Start offset of each group in `members`, length `groups + 1`.
     offsets: Vec<u32>,
-    /// Centroid ids, ordered by group.
     members: Vec<u32>,
 }
 
 impl CoarseIndex {
-    /// Group `k` centroids under `groups` representatives sampled from them.
     fn build(centroids: &[f32], stride: usize, groups: usize) -> Self {
         let k = centroids.len() / stride;
         let groups = groups.min(k).max(1);
@@ -189,8 +152,6 @@ impl CoarseIndex {
                 .copy_from_slice(&centroids[src * stride..(src + 1) * stride]);
         }
 
-        // Nearest representative per centroid. k × groups is small next to
-        // the assignment pass, so brute force is fine here.
         let owners: Vec<u32> = (0..k)
             .into_par_iter()
             .map(|c| {
@@ -235,16 +196,10 @@ impl CoarseIndex {
         self.offsets.len() - 1
     }
 
-    /// Nearest centroid to `v`, searching only the nearest `probes` groups.
     fn nearest(&self, v: &[f32], centroids: &[f32], stride: usize, probes: usize) -> u32 {
         let groups = self.groups();
-        // `best_groups` below is a fixed SH_COARSE_PROBES-long array, so the
-        // clamp has to cover the array bound as well as the group count. The
-        // lower bound keeps `probes - 1` from wrapping.
         let probes = probes.min(groups).clamp(1, SH_COARSE_PROBES);
 
-        // Keep the `probes` closest groups. `probes` is tiny, so a linear
-        // insertion beats a heap.
         let mut best_groups = [(f32::INFINITY, 0u32); SH_COARSE_PROBES];
         for g in 0..groups {
             let d = sq_distance(v, &self.reps[g * stride..(g + 1) * stride]);
@@ -279,19 +234,6 @@ impl CoarseIndex {
     }
 }
 
-/// k-means over per-splat SH coefficient vectors.
-///
-/// Returns `(labels, centroids)` where `labels[i]` indexes `centroids`, and
-/// each centroid is `stride` floats long.
-///
-/// Initialisation is a strided pick over the input rather than k-means++:
-/// with tens of thousands of clusters the seeding cost dominates the
-/// refinement, and the vectors are already Morton-adjacent by the time we
-/// get here. Iterations are capped rather than run to convergence — this
-/// runs inside an interactive export.
-///
-/// Assignment goes through a [`CoarseIndex`], so it is approximate: see the
-/// note above the constants.
 fn sh_kmeans(vectors: &[f32], stride: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
     let n = vectors.len() / stride;
     let k = k.min(n).max(1);
@@ -319,10 +261,6 @@ fn sh_kmeans(vectors: &[f32], stride: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
             break;
         }
 
-        // Counting-sort the point ids by label, then average each cluster in
-        // parallel. Accumulating per-thread sums instead would need
-        // k × stride floats per thread — hundreds of megabytes at these
-        // cluster counts.
         let mut counts = vec![0u32; k + 1];
         for &c in &labels {
             counts[c as usize + 1] += 1;
@@ -346,7 +284,6 @@ fn sh_kmeans(vectors: &[f32], stride: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
                 let start = starts[c] as usize;
                 let end = starts[c + 1] as usize;
                 if start == end {
-                    // Empty cluster keeps its previous position.
                     return;
                 }
                 let mut sums = vec![0.0f32; stride];
@@ -366,21 +303,16 @@ fn sh_kmeans(vectors: &[f32], stride: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
     (labels, centroids)
 }
 
-/// Write a bundled SOG archive.
 pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogError> {
     let count = validate(splats)? as usize;
     if count == 0 {
-        // Every texture would be zero-sized and `meta.json` meaningless.
-        // Fail loudly rather than writing an archive nothing can load.
         return Err(SogError::Encode("no splats to export".to_owned()));
     }
     let order = morton_order(&splats.means);
     let (width, height) = texture_dims(count);
     let pixels = (width as usize) * (height as usize);
-    // Index into `order`, clamping the padding tail to the last splat.
     let at = |i: usize| order[i.min(count - 1)];
 
-    // --- positions -------------------------------------------------------
     let logged: Vec<[f32; 3]> = splats
         .means
         .iter()
@@ -414,7 +346,6 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
         means_u[i * 4 + 3] = 255;
     }
 
-    // --- scales ----------------------------------------------------------
     let flat_scales: Vec<f32> = splats.scales.iter().flatten().copied().collect();
     let scale_codebook = build_codebook(&flat_scales);
     let mut scales = vec![0u8; pixels * 4];
@@ -426,14 +357,12 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
         scales[i * 4 + 3] = 255;
     }
 
-    // --- rotations -------------------------------------------------------
     let mut quats = vec![0u8; pixels * 4];
     for i in 0..pixels {
         let px = encode_quat(splats.rotations[at(i)]);
         quats[i * 4..i * 4 + 4].copy_from_slice(&px);
     }
 
-    // --- DC colour and opacity -------------------------------------------
     let flat_colors: Vec<f32> = splats.colors.iter().flatten().copied().collect();
     let sh0_codebook = build_codebook(&flat_colors);
     let mut sh0 = vec![0u8; pixels * 4];
@@ -446,13 +375,11 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
         sh0[i * 4 + 3] = to_u8(sigmoid(splats.alphas[idx]) * 255.0);
     }
 
-    // --- higher-order SH -------------------------------------------------
     let sh_dim = dim_for_degree(splats.sh_degree);
     let mut sh_files: Vec<(&str, Vec<u8>)> = Vec::new();
     let mut sh_meta = None;
     if sh_dim > 0 {
         let stride = sh_dim * 3;
-        // Reorder the SH vectors to match the Morton ordering used above.
         let mut ordered = vec![0.0f32; count * stride];
         for (dst, &src) in order.iter().enumerate() {
             ordered[dst * stride..(dst + 1) * stride]
@@ -465,7 +392,6 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
 
         let sh_codebook = build_codebook(&centroids);
 
-        // Centroids: SH_CENTROIDS_PER_ROW entries per row, sh_dim pixels each.
         let c_width = (SH_CENTROIDS_PER_ROW * sh_dim) as u32;
         let c_height = (cluster_count.div_ceil(SH_CENTROIDS_PER_ROW)) as u32;
         let mut centroid_px = vec![0u8; (c_width as usize) * (c_height as usize) * 3];
@@ -482,7 +408,6 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
             }
         }
 
-        // Labels: 16-bit split across R and G.
         let mut label_px = vec![0u8; pixels * 3];
         for i in 0..pixels {
             let label = labels[i.min(count - 1)];
@@ -501,25 +426,21 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
         sh_meta = Some(serde_json::json!({
             "count": cluster_count,
             "bands": splats.sh_degree,
-            // A slice, not an array: serde only serializes [T; N <= 32].
             "codebook": &sh_codebook[..],
             "files": ["shN_centroids.webp", "shN_labels.webp"],
         }));
     }
 
-    // --- archive ---------------------------------------------------------
     let mut meta = serde_json::json!({
         "version": VERSION,
         "asset": { "generator": concat!("opengaussian ", env!("CARGO_PKG_VERSION")) },
         "count": count,
-        // window.rs trains with SplatRenderMode::Default, not Mip.
         "antialias": false,
         "means": {
             "mins": mins,
             "maxs": maxs,
             "files": ["means_l.webp", "means_u.webp"],
         },
-        // Slices, not arrays: serde only implements Serialize for [T; N <= 32].
         "scales": { "codebook": &scale_codebook[..], "files": ["scales.webp"] },
         "quats": { "files": ["quats.webp"] },
         "sh0": { "codebook": &sh0_codebook[..], "files": ["sh0.webp"] },
@@ -558,7 +479,6 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
 mod tests {
     use super::*;
 
-    /// Deterministic LCG. Tests must not depend on a real RNG's stream.
     struct Rng(u64);
 
     impl Rng {
@@ -570,16 +490,11 @@ mod tests {
             (self.0 >> 33) as u32
         }
 
-        /// Uniform in [-1, 1).
         fn unit(&mut self) -> f32 {
             self.next_u32() as f32 / (1u32 << 31) as f32 * 2.0 - 1.0
         }
     }
 
-    /// `count` vectors drawn from `modes` random clusters, which is roughly
-    /// how real SH vectors sit: a handful of dominant appearances plus
-    /// per-splat variation. Uniform noise would make nearest-neighbour
-    /// meaningless at this dimensionality and the test would measure nothing.
     fn clustered(
         rng: &mut Rng,
         anchors: &[f32],
@@ -597,21 +512,8 @@ mod tests {
         out
     }
 
-    /// Bounds the cost of the inverted-file approximation.
-    ///
-    /// This is a unit test rather than an end-to-end one through `write_sog`
-    /// because it needs a brute-force reference, and it wants a fixture whose
-    /// geometry it controls: clusters drawn from known anchors, so "nearest
-    /// centroid" is a meaningful question at 45 dimensions. An export-level
-    /// test gets whatever `sh_palette_size` hands it and cannot dial the
-    /// centroids-per-group ratio independently of the splat count.
-    ///
-    /// So drive `CoarseIndex` directly, with more points than groups can hold
-    /// individually: 1024 centroids over SH_COARSE_GROUPS (256) groups is ~4
-    /// centroids per group, of which SH_COARSE_PROBES (4) groups are probed.
     #[test]
     fn ivf_nearest_matches_brute_force() {
-        // Degree-3 SH: 15 coefficients, 3 channels.
         let stride = 15 * 3;
         let modes = 64;
         let k = 1024;
@@ -649,19 +551,11 @@ mod tests {
         let shipped = agreements(SH_COARSE_PROBES);
         let single = agreements(1);
 
-        // Measured on this fixture: 495/512 (96.7%) at the shipped 4 probes,
-        // 306/512 (59.8%) at 1 probe. The threshold sits at 90% — clear of
-        // what we measure, and far enough above the 1-probe number that a
-        // regression narrowing the search trips it. Both numbers are exactly
-        // reproducible: the fixture is a fixed-seed LCG and the index is
-        // deterministic.
         assert!(
             shipped * 100 >= queries * 90,
             "IVF at {SH_COARSE_PROBES} probes agreed with brute force on only \
              {shipped}/{queries} queries"
         );
-        // Guards against the ratio going blind: if probing less did not hurt,
-        // the fixture has stopped exercising the approximation.
         assert!(
             single < shipped,
             "1 probe agreed on {single}/{queries} and {SH_COARSE_PROBES} probes on \
@@ -669,29 +563,20 @@ mod tests {
         );
     }
 
-    /// Pins the palette policy to splat-transform's, evaluated by hand.
     #[test]
     fn sh_palette_size_matches_reference_formula() {
-        // The measured real export: 43763 / 1024 = 42.7, floor(log2) = 5,
-        // min(64, 32) * 1024 = 32768.
         assert_eq!(sh_palette_size(43_763), 32_768);
-        // Exactly the cap, and above it.
         assert_eq!(sh_palette_size(65_536), SH_MAX_CLUSTERS);
         assert_eq!(sh_palette_size(1_000_000), SH_MAX_CLUSTERS);
-        // Around the 1024 "floor" that isn't one: the exponent goes negative.
         assert_eq!(sh_palette_size(2_000), 1_024);
         assert_eq!(sh_palette_size(1_024), 1_024);
         assert_eq!(sh_palette_size(1_023), 512);
         assert_eq!(sh_palette_size(500), 256);
-        // Small scenes: never more centroids than splats.
         assert_eq!(sh_palette_size(3), 2);
         assert_eq!(sh_palette_size(2), 2);
         assert_eq!(sh_palette_size(1), 1);
         assert_eq!(sh_palette_size(0), 0);
 
-        // The defining property, over a wide sweep: a power of two, no
-        // larger than the count, and doubling it would exceed the count
-        // (unless the cap bit).
         for count in (1..5_000).chain([70_000, 131_072, 200_000]) {
             let k = sh_palette_size(count);
             assert!(k.is_power_of_two(), "{count} -> {k} is not a power of two");
@@ -703,8 +588,6 @@ mod tests {
         }
     }
 
-    /// `nearest` writes into a fixed SH_COARSE_PROBES-long array, so an
-    /// over-large `probes` must clamp rather than index out of bounds.
     #[test]
     fn ivf_nearest_clamps_probe_count() {
         let stride = 3;

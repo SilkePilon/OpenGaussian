@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::metrics_chart::{MetricsChart, Series};
+use crate::stat_tile::{StatTile, section, tile_grid};
 
 const OOM_RETRY_MAX_RESOLUTION: u32 = 1600;
 
@@ -31,14 +32,27 @@ fn reduced_for_oom(settings: &TrainSettings) -> TrainSettings {
 }
 
 const RATE_WINDOW: Duration = Duration::from_secs(15);
+const LOG_LINE_LIMIT: i32 = 400;
+const LOG_END_MARK: &str = "log-end";
 
-fn rate_and_eta(d_iter: u32, dt: Duration, remaining: u32) -> Option<(f64, u64)> {
-    if d_iter == 0 || dt < Duration::from_secs(1) {
+fn format_progress(iter: u32, total: u32) -> String {
+    if total == 0 {
+        return format!("{} steps", super::format_thousands(iter));
+    }
+    let percent = (f64::from(iter) / f64::from(total) * 100.0).round();
+    format!(
+        "{} / {} steps · {percent:.0}%",
+        super::format_thousands(iter),
+        super::format_thousands(total)
+    )
+}
+
+fn next_eval_iter(iter: u32, eval_every: u32, total: u32) -> Option<u32> {
+    if eval_every == 0 {
         return None;
     }
-    let rate = f64::from(d_iter) / dt.as_secs_f64();
-    let eta = (f64::from(remaining) / rate).round() as u64;
-    Some((rate, eta))
+    let next = (iter / eval_every + 1) * eval_every;
+    (next <= total).then_some(next)
 }
 
 mod imp {
@@ -55,21 +69,32 @@ mod imp {
         pub eval_row: adw::SpinRow,
         pub start_btn: gtk::Button,
         pub status_label: gtk::Label,
+        pub phase_label: gtk::Label,
         pub progress: gtk::ProgressBar,
-        pub splat_label: gtk::Label,
-        pub rate_label: gtk::Label,
-        pub eta_label: gtk::Label,
-        pub elapsed_label: gtk::Label,
+        pub splat_tile: StatTile,
+        pub rate_tile: StatTile,
+        pub elapsed_tile: StatTile,
+        pub eta_tile: StatTile,
+        pub psnr_tile: StatTile,
+        pub ssim_tile: StatTile,
         pub samples: RefCell<VecDeque<(Instant, u32)>>,
         pub last_total: Cell<u32>,
         pub pause_content: adw::ButtonContent,
-        pub chart: MetricsChart,
+        pub quality_chart: MetricsChart,
+        pub splat_chart: MetricsChart,
+        pub log_view: gtk::TextView,
+        pub log_expander: gtk::Expander,
+        pub run_rows: RefCell<Vec<adw::ActionRow>>,
         pub pause_btn: gtk::Button,
         pub stop_btn: gtk::Button,
         pub failed_page: adw::StatusPage,
         pub running: Cell<bool>,
         pub paused: Cell<bool>,
         pub last_splat_count: Cell<u32>,
+        pub peak_splat_count: Cell<u32>,
+        pub refine_count: Cell<u32>,
+        pub views: Cell<u32>,
+        pub last_eval: Cell<Option<(u32, f32, f32)>>,
         pub epoch: Cell<u64>,
         pub run_settings: RefCell<TrainSettings>,
         pub last_iter: Cell<u32>,
@@ -183,26 +208,80 @@ mod imp {
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .build();
 
-            self.status_label.add_css_class("title-4");
+            self.status_label.add_css_class("title-2");
+            self.status_label.set_xalign(0.0);
+            self.status_label.set_wrap(true);
+            self.phase_label.add_css_class("dim-label");
+            self.phase_label.set_xalign(0.0);
+            self.phase_label.set_wrap(true);
             self.progress.set_show_text(true);
-            for label in [
-                &self.splat_label,
-                &self.rate_label,
-                &self.eta_label,
-                &self.elapsed_label,
-            ] {
-                label.add_css_class("dim-label");
-                label.add_css_class("numeric");
-            }
 
-            let readouts = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            readouts.append(&self.splat_label);
-            readouts.append(&self.rate_label);
-            let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            spacer.set_hexpand(true);
-            readouts.append(&spacer);
-            readouts.append(&self.eta_label);
-            readouts.append(&self.elapsed_label);
+            let header_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            header_box.append(&self.status_label);
+            header_box.append(&self.phase_label);
+            let header_section = gtk::Box::new(gtk::Orientation::Vertical, 10);
+            header_section.append(&header_box);
+            header_section.append(&self.progress);
+
+            for (tile, title) in [
+                (&self.splat_tile, "Splats"),
+                (&self.rate_tile, "Speed"),
+                (&self.elapsed_tile, "Elapsed"),
+                (&self.eta_tile, "Remaining"),
+                (&self.psnr_tile, "PSNR"),
+                (&self.ssim_tile, "SSIM"),
+            ] {
+                tile.install(title);
+            }
+            let tiles = tile_grid(&[
+                &self.splat_tile,
+                &self.rate_tile,
+                &self.elapsed_tile,
+                &self.eta_tile,
+                &self.psnr_tile,
+                &self.ssim_tile,
+            ]);
+
+            self.quality_chart.set_content_height(170);
+            self.splat_chart.set_content_height(140);
+            let quality_frame = gtk::Frame::new(None);
+            quality_frame.set_child(Some(&self.quality_chart));
+            let splat_frame = gtk::Frame::new(None);
+            splat_frame.set_child(Some(&self.splat_chart));
+
+            let mut run_rows = Vec::new();
+            let run_group = adw::PreferencesGroup::new();
+            for title in [
+                "Steps",
+                "SH degree",
+                "Max splats",
+                "Max resolution",
+                "Eval every",
+            ] {
+                let row = adw::ActionRow::builder().title(title).build();
+                run_group.add(&row);
+                run_rows.push(row);
+            }
+            *self.run_rows.borrow_mut() = run_rows;
+            let run_expander = gtk::Expander::new(Some("Settings used for this run"));
+            run_expander.set_child(Some(&run_group));
+
+            self.log_view.set_editable(false);
+            self.log_view.set_cursor_visible(false);
+            self.log_view.set_monospace(true);
+            self.log_view.set_left_margin(8);
+            self.log_view.set_top_margin(4);
+            self.log_view.set_bottom_margin(4);
+            let buffer = self.log_view.buffer();
+            buffer.create_mark(Some(LOG_END_MARK), &buffer.end_iter(), false);
+            let log_scrolled = gtk::ScrolledWindow::builder()
+                .child(&self.log_view)
+                .min_content_height(140)
+                .max_content_height(220)
+                .propagate_natural_height(true)
+                .build();
+            self.log_expander.set_child(Some(&log_scrolled));
+            self.log_expander.set_expanded(true);
 
             self.pause_content
                 .set_icon_name("media-playback-pause-symbolic");
@@ -222,16 +301,35 @@ mod imp {
             controls.append(&self.pause_btn);
             controls.append(&self.stop_btn);
 
-            let running_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-            running_box.append(&self.status_label);
-            running_box.append(&self.progress);
-            running_box.append(&readouts);
-            running_box.append(&self.chart);
-            running_box.append(&controls);
+            self.quality_chart.set_series(
+                &[Series::Psnr, Series::Ssim],
+                "Quality is measured at the first evaluation step",
+            );
+            self.splat_chart.set_series(
+                &[Series::SplatCount],
+                "Splat count appears once densification starts",
+            );
+            self.log_expander.set_label(Some("Activity"));
+
+            let running_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+            running_box.append(&header_section);
+            running_box.append(&section("Live stats", &tiles));
+            running_box.append(&section("Reconstruction quality", &quality_frame));
+            running_box.append(&section("Model size", &splat_frame));
+            running_box.append(&self.log_expander);
+            running_box.append(&run_expander);
             let running_clamp = adw::Clamp::builder()
-                .maximum_size(640)
+                .maximum_size(720)
                 .child(&running_box)
                 .build();
+            let running_scrolled = gtk::ScrolledWindow::builder()
+                .child(&running_clamp)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vexpand(true)
+                .build();
+            let running_page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+            running_page.append(&running_scrolled);
+            running_page.append(&controls);
 
             let retry_btn = gtk::Button::new();
             retry_btn.set_child(Some(
@@ -262,7 +360,7 @@ mod imp {
             self.state_stack.set_transition_duration(200);
             self.state_stack
                 .add_named(&settings_scrolled, Some("settings"));
-            self.state_stack.add_named(&running_clamp, Some("running"));
+            self.state_stack.add_named(&running_page, Some("running"));
             self.state_stack.add_named(&failed_scrolled, Some("failed"));
             self.state_stack.add_named(&nogpu_page, Some("nogpu"));
             self.state_stack.set_vexpand(true);
@@ -344,10 +442,21 @@ impl TrainPanel {
         if let Some(project) = win.project() {
             let train = project.borrow().meta.train.clone();
             if train.last_checkpoint.is_some() {
-                imp.banner.set_title(&format!(
-                    "Trained to iteration {} — splats ready for export",
-                    train.last_iter
-                ));
+                let mut parts = vec![format!(
+                    "Trained to iteration {}",
+                    super::format_thousands(train.last_iter)
+                )];
+                if imp.last_splat_count.get() > 0 {
+                    parts.push(format!(
+                        "{} splats",
+                        crate::chart_data::format_count(imp.last_splat_count.get())
+                    ));
+                }
+                if let Some((_, psnr, ssim)) = imp.last_eval.get() {
+                    parts.push(format!("PSNR {psnr:.2} dB, SSIM {ssim:.3}"));
+                }
+                imp.banner
+                    .set_title(&format!("{} — splats ready for export", parts.join(" · ")));
                 imp.banner.set_revealed(true);
             } else {
                 imp.banner.set_revealed(false);
@@ -409,18 +518,28 @@ impl TrainPanel {
         imp.running.set(true);
         imp.paused.set(false);
         imp.last_splat_count.set(0);
+        imp.peak_splat_count.set(0);
+        imp.refine_count.set(0);
+        imp.views.set(0);
+        imp.last_eval.set(None);
         imp.last_iter.set(0);
         imp.elapsed_base.set(Duration::ZERO);
         imp.span_started.set(Some(Instant::now()));
         imp.banner.set_revealed(false);
-        imp.chart.clear();
+        imp.quality_chart.clear();
+        imp.splat_chart.clear();
         imp.status_label.set_text("Starting…");
+        imp.phase_label
+            .set_text("Preparing the trainer and the dataset");
         imp.progress.set_fraction(0.0);
         imp.progress.set_text(None);
-        imp.splat_label.set_text("0 splats");
-        imp.rate_label.set_text("");
-        imp.eta_label.set_text("");
-        imp.elapsed_label.set_text("0:00");
+        imp.splat_tile.reset("0");
+        imp.rate_tile.reset("—");
+        imp.elapsed_tile.reset("0:00");
+        imp.eta_tile.reset("—");
+        imp.psnr_tile.set("—", "no evaluation yet");
+        imp.ssim_tile.set("—", "no evaluation yet");
+        imp.log_view.buffer().set_text("");
         imp.samples.borrow_mut().clear();
         imp.last_total.set(0);
         imp.pause_content
@@ -450,6 +569,19 @@ impl TrainPanel {
         let project_dir = project.borrow().dir.clone();
 
         *imp.run_settings.borrow_mut() = settings.clone();
+        let subtitles = [
+            super::format_thousands(settings.total_steps),
+            settings.sh_degree.to_string(),
+            super::format_thousands(settings.max_splats),
+            format!("{} px", settings.max_resolution),
+            format!(
+                "every {} steps",
+                super::format_thousands(settings.eval_every)
+            ),
+        ];
+        for (row, subtitle) in imp.run_rows.borrow().iter().zip(subtitles) {
+            row.set_subtitle(&subtitle);
+        }
         imp.epoch.set(imp.epoch.get() + 1);
         let epoch = imp.epoch.get();
 
@@ -489,10 +621,17 @@ impl TrainPanel {
     fn on_train_event(&self, event: TrainEvent) {
         let imp = self.imp();
         match event {
-            TrainEvent::Loading => imp.status_label.set_text("Loading dataset…"),
+            TrainEvent::Loading => {
+                imp.status_label.set_text("Loading dataset…");
+                imp.phase_label
+                    .set_text("Reading images and camera poses from the project");
+                self.append_log("Loading dataset");
+            }
             TrainEvent::DatasetReady { views } => {
-                imp.status_label
-                    .set_text(&format!("Training on {views} views"));
+                imp.views.set(views);
+                imp.status_label.set_text("Training…");
+                self.update_phase_label();
+                self.append_log(&format!("Dataset ready — {views} views"));
             }
             TrainEvent::Step { iter, total } => {
                 #[cfg(debug_assertions)]
@@ -505,8 +644,11 @@ impl TrainPanel {
                     imp.progress
                         .set_fraction(f64::from(iter) / f64::from(total));
                 }
-                imp.progress.set_text(Some(&format!("{iter} / {total}")));
+                imp.progress.set_text(Some(&format_progress(iter, total)));
                 if !imp.paused.get() {
+                    if iter.is_multiple_of(10) {
+                        self.update_phase_label();
+                    }
                     let mut samples = imp.samples.borrow_mut();
                     let now = Instant::now();
                     samples.push_back((now, iter));
@@ -520,14 +662,37 @@ impl TrainPanel {
                 }
             }
             TrainEvent::Refined { splat_count } => {
+                let previous = imp.last_splat_count.get();
+                imp.refine_count.set(imp.refine_count.get() + 1);
                 self.set_splat_count(splat_count);
-                imp.chart
+                imp.splat_chart
                     .push(Series::SplatCount, imp.last_iter.get(), splat_count as f32);
+                let delta = i64::from(splat_count) - i64::from(previous);
+                self.append_log(&format!(
+                    "Densified at iteration {} — {} splats ({}{})",
+                    super::format_thousands(imp.last_iter.get()),
+                    crate::chart_data::format_count(splat_count),
+                    if delta < 0 { "-" } else { "+" },
+                    crate::chart_data::format_count(delta.unsigned_abs() as u32),
+                ));
             }
-            TrainEvent::Eval { iter, psnr, .. } => imp.chart.push(Series::Psnr, iter, psnr),
+            TrainEvent::Eval { iter, psnr, ssim } => {
+                imp.last_eval.set(Some((iter, psnr, ssim)));
+                imp.quality_chart.push(Series::Psnr, iter, psnr);
+                imp.quality_chart.push(Series::Ssim, iter, ssim);
+                let at = format!("at iteration {}", super::format_thousands(iter));
+                imp.psnr_tile.set(&format!("{psnr:.2} dB"), &at);
+                imp.ssim_tile.set(&format!("{ssim:.3}"), &at);
+                self.append_log(&format!(
+                    "Evaluated at iteration {} — PSNR {psnr:.2} dB, SSIM {ssim:.3}",
+                    super::format_thousands(iter)
+                ));
+                self.update_phase_label();
+            }
             TrainEvent::SplatsUpdated { count } => self.set_splat_count(count),
             TrainEvent::Warning(msg) => {
                 tracing::warn!("training warning: {msg}");
+                self.append_log(&format!("Warning — {msg}"));
                 if let Some(win) = self.window() {
                     win.show_toast(&msg);
                 }
@@ -538,21 +703,96 @@ impl TrainPanel {
     }
 
     fn set_splat_count(&self, count: u32) {
-        self.imp().last_splat_count.set(count);
-        self.imp().splat_label.set_text(&format!(
-            "{} splats",
-            crate::chart_data::format_count(count)
-        ));
+        let imp = self.imp();
+        imp.last_splat_count.set(count);
+        let peak = imp.peak_splat_count.get().max(count);
+        imp.peak_splat_count.set(peak);
+        let budget = imp.run_settings.borrow().max_splats;
+        let caption = if budget > 0 {
+            format!(
+                "{:.0}% of the {} budget",
+                f64::from(count) / f64::from(budget) * 100.0,
+                crate::chart_data::format_count(budget)
+            )
+        } else {
+            format!("peak {}", crate::chart_data::format_count(peak))
+        };
+        imp.splat_tile
+            .set(&crate::chart_data::format_count(count), &caption);
     }
 
-    fn update_elapsed(&self) {
+    fn update_phase_label(&self) {
+        let imp = self.imp();
+        if imp.paused.get() {
+            imp.phase_label
+                .set_text("Paused — splats stay editable until you resume");
+            return;
+        }
+        let mut parts = Vec::new();
+        let views = imp.views.get();
+        if views > 0 {
+            parts.push(format!("Optimising against {views} views"));
+        } else {
+            parts.push("Optimising splats".to_owned());
+        }
+        if imp.refine_count.get() > 0 {
+            parts.push(format!("{} densify passes", imp.refine_count.get()));
+        }
+        let (eval_every, total) = {
+            let s = imp.run_settings.borrow();
+            (s.eval_every, imp.last_total.get().max(s.total_steps))
+        };
+        match next_eval_iter(imp.last_iter.get(), eval_every, total) {
+            Some(next) => parts.push(format!(
+                "next quality check at {}",
+                super::format_thousands(next)
+            )),
+            None => parts.push("no further quality checks scheduled".to_owned()),
+        }
+        imp.phase_label.set_text(&parts.join(" · "));
+    }
+
+    fn elapsed(&self) -> Duration {
         let imp = self.imp();
         let mut total = imp.elapsed_base.get();
         if let Some(started) = imp.span_started.get() {
             total += started.elapsed();
         }
-        imp.elapsed_label
-            .set_text(&super::format_duration_secs(total.as_secs()));
+        total
+    }
+
+    fn append_log(&self, line: &str) {
+        let imp = self.imp();
+        let buffer = imp.log_view.buffer();
+        let stamp = super::format_duration_secs(self.elapsed().as_secs());
+        buffer.insert(&mut buffer.end_iter(), &format!("{stamp:>7}  {line}\n"));
+
+        let overflow = buffer.line_count() - LOG_LINE_LIMIT;
+        if overflow > 0 {
+            let mut start = buffer.start_iter();
+            let mut cut = buffer
+                .iter_at_line(overflow)
+                .unwrap_or_else(|| buffer.end_iter());
+            buffer.delete(&mut start, &mut cut);
+        }
+        if let Some(mark) = buffer.mark(LOG_END_MARK) {
+            buffer.move_mark(&mark, &buffer.end_iter());
+            if imp.log_expander.is_expanded() {
+                imp.log_view.scroll_mark_onscreen(&mark);
+            }
+        }
+    }
+
+    fn update_elapsed(&self) {
+        let imp = self.imp();
+        imp.elapsed_tile.set(
+            &super::format_duration_secs(self.elapsed().as_secs()),
+            if imp.paused.get() {
+                "clock stopped while paused"
+            } else {
+                ""
+            },
+        );
         self.update_rate_eta();
     }
 
@@ -567,22 +807,30 @@ impl TrainPanel {
                 if remaining == 0 {
                     return None;
                 }
-                rate_and_eta(
+                super::rate_and_eta(
                     last_i.saturating_sub(*first_i),
                     last_t.duration_since(*first_t),
                     remaining,
                 )
+                .map(|(rate, eta)| (rate, eta, remaining))
             })
             .flatten();
         match estimate {
-            Some((rate, eta)) => {
-                imp.rate_label.set_text(&format!("{rate:.1} steps/s"));
-                imp.eta_label
-                    .set_text(&format!("~{} left", super::format_duration_secs(eta)));
+            Some((rate, eta, remaining)) => {
+                imp.rate_tile
+                    .set(&format!("{rate:.1}/s"), "steps per second");
+                imp.eta_tile.set(
+                    &format!("~{}", super::format_duration_secs(eta)),
+                    &format!("{} steps to go", super::format_thousands(remaining)),
+                );
+            }
+            None if imp.paused.get() => {
+                imp.rate_tile.set("—", "paused");
+                imp.eta_tile.set("—", "paused");
             }
             None => {
-                imp.rate_label.set_text("");
-                imp.eta_label.set_text("");
+                imp.rate_tile.set("—", "measuring…");
+                imp.eta_tile.set("—", "measuring…");
             }
         }
     }
@@ -620,6 +868,12 @@ impl TrainPanel {
             .set_icon_name("media-playback-start-symbolic");
         imp.pause_content.set_label("Resume");
         imp.status_label.set_text("Paused");
+        self.update_phase_label();
+        self.update_rate_eta();
+        self.append_log(&format!(
+            "Paused at iteration {}",
+            super::format_thousands(imp.last_iter.get())
+        ));
         win.set_splats_editable(true);
     }
 
@@ -657,6 +911,8 @@ impl TrainPanel {
             .set_icon_name("media-playback-pause-symbolic");
         imp.pause_content.set_label("Pause");
         imp.status_label.set_text("Training…");
+        self.update_phase_label();
+        self.append_log("Resumed");
         win.set_splats_editable(false);
     }
 
@@ -721,13 +977,6 @@ impl TrainPanel {
         imp.paused.set(false);
 
         let description = if is_oom(&msg) {
-            // A wgpu out-of-memory surfaces as a panic on the cubecl device
-            // thread, which can leave the in-process memory bookkeeping
-            // corrupt — every later kernel launch (a retried session, or the
-            // viewer drawing the splat view) then dies on memory_manage
-            // asserts. Drop the session and the viewer's splat view so
-            // nothing submits to the poisoned device, and tell the user to
-            // restart before training again.
             if let Some(win) = self.window() {
                 win.train_session().borrow_mut().take();
                 win.viewport().clear_splat_view();
@@ -744,6 +993,7 @@ impl TrainPanel {
         } else {
             msg.clone()
         };
+        let description = format!("{description}\n\n{}", self.run_context());
 
         imp.failed_page.set_description(Some(&description));
         imp.state_stack.set_visible_child_name("failed");
@@ -752,6 +1002,33 @@ impl TrainPanel {
             win.set_stage_status(Stage::Train, &StageStatus::Failed(msg));
             win.show_toast("Training failed");
         }
+    }
+
+    fn run_context(&self) -> String {
+        let imp = self.imp();
+        let mut parts = vec![format!(
+            "Reached iteration {} of {} after {}",
+            super::format_thousands(imp.last_iter.get()),
+            super::format_thousands(
+                imp.last_total
+                    .get()
+                    .max(imp.run_settings.borrow().total_steps)
+            ),
+            super::format_duration_secs(self.elapsed().as_secs()),
+        )];
+        if imp.last_splat_count.get() > 0 {
+            parts.push(format!(
+                "with {} splats",
+                crate::chart_data::format_count(imp.last_splat_count.get())
+            ));
+        }
+        if let Some((iter, psnr, ssim)) = imp.last_eval.get() {
+            parts.push(format!(
+                "last quality check at iteration {}: PSNR {psnr:.2} dB, SSIM {ssim:.3}",
+                super::format_thousands(iter)
+            ));
+        }
+        parts.join(", ")
     }
 
     fn on_stream_closed(&self) {
@@ -764,7 +1041,8 @@ impl TrainPanel {
         imp.paused.set(false);
         let msg = "The training process stopped unexpectedly — this usually means the GPU \
                    ran out of memory. Lower Max splats or Max resolution and try again.";
-        imp.failed_page.set_description(Some(msg));
+        imp.failed_page
+            .set_description(Some(&format!("{msg}\n\n{}", self.run_context())));
         imp.state_stack.set_visible_child_name("failed");
         if let Some(win) = self.window() {
             win.set_splats_editable(win.train_session().borrow().is_some());
@@ -816,16 +1094,23 @@ mod tests {
     }
 
     #[test]
-    fn rate_and_eta_needs_a_meaningful_window() {
-        assert_eq!(rate_and_eta(0, Duration::from_secs(10), 100), None);
-        assert_eq!(rate_and_eta(50, Duration::from_millis(500), 100), None);
+    fn progress_text_carries_steps_and_percent() {
+        assert_eq!(format_progress(7_500, 30_000), "7,500 / 30,000 steps · 25%");
+        assert_eq!(format_progress(120, 0), "120 steps");
     }
 
     #[test]
-    fn rate_and_eta_estimates_from_the_window() {
-        let (rate, eta) = rate_and_eta(100, Duration::from_secs(10), 3000).unwrap();
-        assert!((rate - 10.0).abs() < 1e-9);
-        assert_eq!(eta, 300);
+    fn next_eval_lands_on_the_following_multiple() {
+        assert_eq!(next_eval_iter(0, 1_000, 30_000), Some(1_000));
+        assert_eq!(next_eval_iter(999, 1_000, 30_000), Some(1_000));
+        assert_eq!(next_eval_iter(1_000, 1_000, 30_000), Some(2_000));
+    }
+
+    #[test]
+    fn next_eval_stops_at_the_end_of_the_run() {
+        assert_eq!(next_eval_iter(29_999, 1_000, 30_000), Some(30_000));
+        assert_eq!(next_eval_iter(30_000, 1_000, 30_000), None);
+        assert_eq!(next_eval_iter(100, 0, 30_000), None);
     }
 
     #[test]

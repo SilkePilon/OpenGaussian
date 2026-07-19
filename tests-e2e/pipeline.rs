@@ -217,13 +217,8 @@ async fn full_pipeline_import_sfm_train_export() {
     );
 }
 
-/// The steps for the checkpoint-export test: just enough training to write a
-/// checkpoint. Quality is irrelevant here — only the export path is on trial.
 const CHECKPOINT_EXPORT_STEPS: u32 = 400;
 
-/// Regression test for exporting without a live training session: train
-/// briefly, drop the session, then decode the newest checkpoint and encode
-/// SOG and glTF from it — the path the app takes after a restart.
 #[tokio::test]
 #[ignore = "requires a GPU, vendor/sfm binaries, and OPENGAUSSIAN_TEST_DATASET"]
 async fn export_sog_and_gltf_from_checkpoint_without_live_session() {
@@ -293,8 +288,6 @@ async fn export_sog_and_gltf_from_checkpoint_without_live_session() {
     assert_eq!(failed, None, "training failed");
     assert!(done, "training event stream ended without Done");
 
-    // Drop the session before exporting: this is the app-restarted case,
-    // where only the checkpoint on disk and a bare burn device exist.
     session.stop();
     drop(session);
 

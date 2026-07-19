@@ -10,6 +10,31 @@ use og_core::project::Project;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+enum CleanupMessage {
+    Progress {
+        fraction: f32,
+        label: &'static str,
+    },
+    Done {
+        means: Vec<glam::Vec3>,
+        report: og_train::cleanup::CleanupReport,
+    },
+    Failed(anyhow::Error),
+}
+
+fn cleanup_summary(report: &og_train::cleanup::CleanupReport, selected: usize) -> String {
+    let parts: Vec<String> = report
+        .breakdown()
+        .into_iter()
+        .map(|(label, count)| format!("{} {label}", crate::chart_data::format_count(count)))
+        .collect();
+    format!(
+        "Selected {} splats to remove — {}",
+        crate::chart_data::format_count(selected as u32),
+        parts.join(", ")
+    )
+}
+
 mod imp {
     use super::*;
 
@@ -23,6 +48,8 @@ mod imp {
         pub step_indicators: RefCell<Vec<crate::step_indicator::StepIndicator>>,
         #[cfg(debug_assertions)]
         pub train_panel: RefCell<Option<crate::stages::train::TrainPanel>>,
+        #[cfg(debug_assertions)]
+        pub poses_panel: RefCell<Option<crate::stages::poses::PosesPanel>>,
         pub viewport: crate::viewport::Viewport,
         pub viewer_window: RefCell<Option<adw::Window>>,
         pub project: RefCell<Option<Rc<RefCell<Project>>>>,
@@ -31,6 +58,9 @@ mod imp {
         pub splats_editable: Cell<bool>,
         pub cleanup_epoch: Cell<u64>,
         pub cleanup_bar: RefCell<Option<crate::viewer_window::CleanupBar>>,
+        pub auto_clean_running: Cell<bool>,
+        pub camera_state: RefCell<og_viewer::CameraState>,
+        pub timeline: RefCell<Option<crate::timeline::Timeline>>,
     }
 
     #[glib::object_subclass]
@@ -48,13 +78,15 @@ mod imp {
             obj.set_default_size(640, 740);
 
             let train_panel = crate::stages::train::TrainPanel::new();
+            let poses_panel = crate::stages::poses::PosesPanel::new();
             #[cfg(debug_assertions)]
             {
                 *self.train_panel.borrow_mut() = Some(train_panel.clone());
+                *self.poses_panel.borrow_mut() = Some(poses_panel.clone());
             }
             let panels: [gtk::Widget; 4] = [
                 crate::stages::import::ImportPanel::new().upcast(),
-                crate::stages::poses::PosesPanel::new().upcast(),
+                poses_panel.upcast(),
                 train_panel.upcast(),
                 crate::stages::export::ExportPanel::new().upcast(),
             ];
@@ -184,11 +216,38 @@ mod imp {
                     #[weak]
                     obj,
                     move || {
-                        if og_sfm::discover::find_binaries().is_err() {
+                        let usable = og_sfm::discover::find_binaries().is_ok_and(|bins| {
+                            og_sfm::discover::supports_global_mapper(&bins.colmap)
+                        });
+                        if !usable {
                             crate::sfm_installer::present(&obj);
                         }
                     }
                 ));
+            }
+
+            #[cfg(debug_assertions)]
+            if let Ok(dir) = std::env::var("OPENGAUSSIAN_AUTORUN_POSES") {
+                glib::timeout_add_seconds_local_once(
+                    2,
+                    clone!(
+                        #[weak]
+                        obj,
+                        move || {
+                            match og_core::project::Project::open(std::path::Path::new(&dir)) {
+                                Ok(project) => obj.set_project(project),
+                                Err(e) => {
+                                    tracing::error!("autorun: could not open {dir}: {e}");
+                                    return;
+                                }
+                            }
+                            if let Some(panel) = obj.imp().poses_panel.borrow().as_ref() {
+                                tracing::info!("autorun: starting pose recovery");
+                                panel.debug_start();
+                            }
+                        }
+                    ),
+                );
             }
 
             #[cfg(debug_assertions)]
@@ -215,12 +274,61 @@ mod imp {
                                 tracing::info!("autorun: starting training");
                                 panel.debug_start();
                             }
+                            autorun_video(&obj);
                         }
                     ),
                 );
             }
         }
     }
+
+    #[cfg(debug_assertions)]
+    fn autorun_video(obj: &super::Window) {
+        let Ok(output) = std::env::var("OPENGAUSSIAN_AUTORUN_VIDEO") else {
+            return;
+        };
+        glib::timeout_add_seconds_local_once(
+            25,
+            clone!(
+                #[weak]
+                obj,
+                move || {
+                    let Some(timeline) = obj.timeline_slot().borrow().clone() else {
+                        tracing::error!("autorun: no timeline");
+                        return;
+                    };
+                    timeline.debug_demo_keys();
+                    tracing::info!(
+                        "autorun: rendering {} keys to {output}",
+                        timeline.track().keys().len()
+                    );
+                    crate::render_job::debug_render(
+                        &obj,
+                        timeline.track(),
+                        std::path::PathBuf::from(&output),
+                    );
+                    glib::timeout_add_seconds_local_once(
+                        20,
+                        clone!(
+                            #[weak]
+                            obj,
+                            move || {
+                                tracing::info!("autorun: reopening the 3D view");
+                                let open = obj.viewer_window_slot().borrow().clone();
+                                if let Some(window) = open {
+                                    window.close();
+                                }
+                                crate::viewer_window::present(&obj);
+                            }
+                        ),
+                    );
+                }
+            ),
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn autorun_video(_: &super::Window) {}
 
     impl WidgetImpl for Window {}
     impl WindowImpl for Window {}
@@ -253,6 +361,7 @@ impl Window {
         *self.imp().project.borrow_mut() = Some(Rc::new(RefCell::new(project)));
         self.refresh_stage_statuses();
         self.viewport().clear();
+        self.load_camera_state();
         self.refresh_scene_overlay();
         self.imp().main_stack.set_visible_child_name("wizard");
         self.push_through(resume_at);
@@ -314,6 +423,44 @@ impl Window {
 
     pub fn viewport(&self) -> crate::viewport::Viewport {
         self.imp().viewport.clone()
+    }
+
+    pub fn camera_state(&self) -> og_viewer::CameraState {
+        self.imp().camera_state.borrow().clone()
+    }
+
+    pub fn timeline_slot(&self) -> &RefCell<Option<crate::timeline::Timeline>> {
+        &self.imp().timeline
+    }
+
+    fn load_camera_state(&self) {
+        let state = match self.project() {
+            Some(project) => og_viewer::CameraState::load(&project.borrow().camera_file()),
+            None => og_viewer::CameraState::default(),
+        };
+        self.viewport().set_grade(state.grade);
+        if let Some(timeline) = self.imp().timeline.borrow().as_ref() {
+            timeline.set_track(state.track.clone());
+        }
+        *self.imp().camera_state.borrow_mut() = state;
+    }
+
+    pub fn save_camera_state(&self) {
+        let imp = self.imp();
+        {
+            let mut state = imp.camera_state.borrow_mut();
+            state.grade = self.viewport().grade();
+            if let Some(timeline) = imp.timeline.borrow().as_ref() {
+                state.track = timeline.track();
+            }
+        }
+        let Some(project) = self.project() else {
+            return;
+        };
+        let path = project.borrow().camera_file();
+        if let Err(e) = imp.camera_state.borrow().save(&path) {
+            tracing::warn!("could not save camera state to {}: {e}", path.display());
+        }
     }
 
     pub fn viewer_window_slot(&self) -> &RefCell<Option<adw::Window>> {
@@ -395,6 +542,137 @@ impl Window {
                 }
             }
         });
+    }
+
+    pub fn run_auto_cleanup(&self, settings: og_train::cleanup::CleanupSettings) {
+        let imp = self.imp();
+        if imp.auto_clean_running.get() {
+            return;
+        }
+        if !self.splats_editable() {
+            self.show_toast("Pause or finish training before cleaning up");
+            return;
+        }
+        let existing = imp
+            .splat_editor
+            .borrow()
+            .as_ref()
+            .map(|editor| editor.base.clone());
+        let splats = match existing {
+            Some(splats) => splats,
+            None => {
+                let Some(view) = self.train_session().borrow().as_ref().map(|s| s.splats()) else {
+                    return;
+                };
+                let Some(splats) = view.latest() else {
+                    self.show_toast("No splats to clean up yet");
+                    return;
+                };
+                splats.bake_min_scale()
+            }
+        };
+
+        imp.auto_clean_running.set(true);
+        self.set_cleanup_progress(Some((0.0, "Reading the model from the GPU")));
+        self.refresh_cleanup_bar();
+        let epoch = imp.cleanup_epoch.get();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let attr_splats = splats.clone();
+        crate::runtime().spawn(async move {
+            let attrs = match og_train::splat_attributes(&attr_splats).await {
+                Ok(attrs) => attrs,
+                Err(e) => {
+                    let _ = tx.send(CleanupMessage::Failed(e));
+                    return;
+                }
+            };
+            let progress_tx = tx.clone();
+            let flagged = tokio::task::spawn_blocking(move || {
+                let report = og_train::cleanup::flag_splats_with_progress(
+                    og_train::cleanup::SplatAttrs {
+                        means: &attrs.means,
+                        max_scales: &attrs.max_scales,
+                        opacities: &attrs.opacities,
+                    },
+                    &settings,
+                    &mut |p| {
+                        let _ = progress_tx.send(CleanupMessage::Progress {
+                            fraction: p.fraction,
+                            label: p.label,
+                        });
+                    },
+                );
+                (attrs.means, report)
+            })
+            .await;
+            let _ = match flagged {
+                Ok((means, report)) => tx.send(CleanupMessage::Done { means, report }),
+                Err(e) => tx.send(CleanupMessage::Failed(anyhow::anyhow!(
+                    "cleanup task did not finish: {e}"
+                ))),
+            };
+        });
+
+        let win = self.clone();
+        glib::spawn_future_local(async move {
+            while let Some(message) = rx.recv().await {
+                let stale = win.imp().cleanup_epoch.get() != epoch || !win.splats_editable();
+                if stale {
+                    break;
+                }
+                match message {
+                    CleanupMessage::Progress { fraction, label } => {
+                        win.set_cleanup_progress(Some((fraction, label)));
+                        continue;
+                    }
+                    CleanupMessage::Done { means, report } => {
+                        win.imp().auto_clean_running.set(false);
+                        win.set_cleanup_progress(None);
+                        win.apply_cleanup_report(splats, means, &report);
+                    }
+                    CleanupMessage::Failed(e) => {
+                        tracing::error!("auto cleanup failed: {e:#}");
+                        win.imp().auto_clean_running.set(false);
+                        win.set_cleanup_progress(None);
+                        win.show_toast("Could not read the model for cleanup");
+                        win.refresh_cleanup_bar();
+                    }
+                }
+                return;
+            }
+            win.imp().auto_clean_running.set(false);
+            win.set_cleanup_progress(None);
+            win.refresh_cleanup_bar();
+        });
+    }
+
+    fn set_cleanup_progress(&self, state: Option<(f32, &str)>) {
+        if let Some(bar) = self.imp().cleanup_bar.borrow().as_ref() {
+            bar.set_progress(state);
+        }
+    }
+
+    fn apply_cleanup_report(
+        &self,
+        splats: og_train::Splats,
+        means: Vec<glam::Vec3>,
+        report: &og_train::cleanup::CleanupReport,
+    ) {
+        let selected = {
+            let slot = self.imp().splat_editor.clone();
+            let mut slot = slot.borrow_mut();
+            let editor = slot.get_or_insert_with(|| crate::splat_editor::SplatEditor {
+                base: splats,
+                state: crate::splat_editor::SelectionState::new(means),
+            });
+            editor.state.select_mask(&report.mask())
+        };
+        self.cleanup_changed();
+        if selected == 0 {
+            self.show_toast("Nothing to clean up — no floaters found");
+        } else {
+            self.show_toast(&cleanup_summary(report, selected));
+        }
     }
 
     pub fn cleanup_changed(&self) {

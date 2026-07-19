@@ -120,6 +120,50 @@ pub async fn splat_means(splats: &Splats) -> anyhow::Result<Vec<glam::Vec3>> {
         .collect())
 }
 
+pub struct SplatAttributes {
+    pub means: Vec<glam::Vec3>,
+    pub max_scales: Vec<f32>,
+    pub opacities: Vec<f32>,
+}
+
+pub async fn splat_attributes(splats: &Splats) -> anyhow::Result<SplatAttributes> {
+    let means = splat_means(splats).await?;
+
+    let scales: Vec<f32> = splats
+        .scales()
+        .into_data_async()
+        .await
+        .map_err(|e| anyhow::anyhow!("fetching scales from GPU: {e:?}"))?
+        .into_vec()
+        .map_err(|e| anyhow::anyhow!("converting scales to f32: {e:?}"))?;
+    let max_scales: Vec<f32> = scales
+        .chunks_exact(3)
+        .map(|s| s[0].max(s[1]).max(s[2]))
+        .collect();
+
+    let opacities: Vec<f32> = splats
+        .opacities()
+        .into_data_async()
+        .await
+        .map_err(|e| anyhow::anyhow!("fetching opacities from GPU: {e:?}"))?
+        .into_vec()
+        .map_err(|e| anyhow::anyhow!("converting opacities to f32: {e:?}"))?;
+
+    if means.len() != max_scales.len() || means.len() != opacities.len() {
+        anyhow::bail!(
+            "splat attribute length mismatch: {} means, {} scales, {} opacities",
+            means.len(),
+            max_scales.len(),
+            opacities.len()
+        );
+    }
+    Ok(SplatAttributes {
+        means,
+        max_scales,
+        opacities,
+    })
+}
+
 pub async fn export_ply_splats(splats: Splats, path: &Path) -> anyhow::Result<()> {
     let bytes = brush_serde::splat_to_ply(splats, None)
         .await
@@ -146,13 +190,6 @@ pub async fn read_splats_from(view: &SplatView) -> Option<RawSplats> {
     }
 }
 
-/// Decode a checkpoint PLY back into CPU-side splat buffers.
-///
-/// Routes through `into_splats` and the existing GPU readback rather than
-/// reading `SplatData`'s vectors directly: its quaternion component order
-/// and SH coefficient layout are brush-internal, and going through the same
-/// path the live session uses guarantees both produce identical
-/// `RawSplats`.
 pub async fn read_splats_from_checkpoint(
     path: &Path,
     device: burn_wgpu::WgpuDevice,

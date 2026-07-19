@@ -24,6 +24,9 @@ pub async fn run_sfm(
     cancel: CancellationToken,
 ) -> Result<SfmResult, SfmError> {
     let total = count_input_images(images_dir)?;
+    if !crate::discover::supports_global_mapper(&bins.colmap) {
+        return Err(SfmError::ColmapTooOld);
+    }
     tokio::fs::create_dir_all(sparse_out).await?;
 
     tracing::info!(images = total, "starting SfM pipeline");
@@ -50,8 +53,8 @@ pub async fn run_sfm(
     cmd.arg(matcher_cmd).arg("--database_path").arg(database);
     run_phase(cmd, SfmPhase::Matching, &events, &cancel).await?;
 
-    let mut cmd = Command::new(&bins.glomap);
-    cmd.arg("mapper")
+    let mut cmd = Command::new(&bins.colmap);
+    cmd.arg("global_mapper")
         .arg("--database_path")
         .arg(database)
         .arg("--image_path")

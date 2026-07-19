@@ -3,6 +3,7 @@ use brush_render::camera::Camera;
 use brush_render::{Splats, TextureMode, burn_glue::resolve_to_cube_float, render_splats};
 use glam::{Mat4, UVec2, Vec3};
 
+use crate::grade::{Grade, GradeUniform};
 use crate::overlay::{FrustumLines, OverlayPipeline, PointVertex};
 
 #[derive(Clone, Debug)]
@@ -17,7 +18,9 @@ pub struct SceneInput<'a> {
     pub splats: Option<&'a Splats>,
     pub points: &'a [PointVertex],
     pub frusta: &'a [FrustumLines],
+    pub lines: &'a [PointVertex],
     pub show_overlay: bool,
+    pub grade: Grade,
 }
 
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -175,7 +178,9 @@ impl Viewer {
                 splats: None,
                 points,
                 frusta,
+                lines: &[],
                 show_overlay: true,
+                grade: Grade::default(),
             },
             cam,
             w,
@@ -201,13 +206,14 @@ impl Viewer {
                     UVec2::new(w, h),
                     Vec3::ZERO,
                     None,
-                    TextureMode::Packed,
+                    TextureMode::Float,
                 )
                 .await
                 .0,
             ),
             None => None,
         };
+        let grade = scene.grade.uniform();
 
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("og-viewer target"),
@@ -238,6 +244,7 @@ impl Viewer {
                     &handle.resource().buffer,
                     w,
                     h,
+                    grade,
                 ))
             }
             None => None,
@@ -256,7 +263,12 @@ impl Viewer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: f64::from(grade.background[0]),
+                            g: f64::from(grade.background[1]),
+                            b: f64::from(grade.background[2]),
+                            a: f64::from(grade.background[3]),
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -274,9 +286,13 @@ impl Viewer {
                     &self.device,
                     &self.queue,
                     &mut pass,
-                    scene.points,
-                    scene.frusta,
-                    view_proj(cam),
+                    crate::overlay::OverlayScene {
+                        points: scene.points,
+                        frusta: scene.frusta,
+                        lines: scene.lines,
+                        view_proj: view_proj(cam),
+                        viewport: (w, h),
+                    },
                 );
             }
         }
@@ -368,6 +384,15 @@ fn view_proj(cam: &Camera) -> Mat4 {
     proj * flip_y * Mat4::from(cam.world_to_local())
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BlitUniforms {
+    img_width: u32,
+    img_height: u32,
+    pad: [u32; 2],
+    grade: GradeUniform,
+}
+
 struct SplatBlitPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -382,7 +407,7 @@ impl SplatBlitPipeline {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("og-viewer splat blit uniforms"),
-            size: 8,
+            size: std::mem::size_of::<BlitUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -455,8 +480,15 @@ impl SplatBlitPipeline {
         image_buffer: &wgpu::Buffer,
         w: u32,
         h: u32,
+        grade: GradeUniform,
     ) -> wgpu::BindGroup {
-        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[w, h]));
+        let uniforms = BlitUniforms {
+            img_width: w,
+            img_height: h,
+            pad: [0; 2],
+            grade,
+        };
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("og-viewer splat blit bind group"),
             layout: &self.bind_group_layout,

@@ -1,5 +1,3 @@
-//! GLB writer tests for KHR_gaussian_splatting.
-
 use og_io::export::SplatBuffers;
 use og_io::export::gltf::write_glb;
 
@@ -35,7 +33,6 @@ fn write_to_vec(splats: &SplatBuffers) -> Vec<u8> {
     out
 }
 
-/// Split a GLB into its parsed JSON chunk and its binary chunk.
 fn split_glb(glb: &[u8]) -> (serde_json::Value, Vec<u8>) {
     assert_eq!(&glb[0..4], b"glTF", "magic");
     assert_eq!(
@@ -82,15 +79,6 @@ fn declares_the_extension_as_required() {
     assert!(required.contains(&"KHR_gaussian_splatting"));
 }
 
-/// The scene node must carry the PLY -> glTF coordinate rotation.
-///
-/// [`SplatBuffers`] is PLY-space data; glTF's reference tooling
-/// (splat-transform) bakes such data into identity space before writing GLB
-/// and emits a bare `{ "mesh": 0 }` node. We keep the mesh-local data in PLY
-/// space and put the 180-degree rotation about Z on the node instead, so the
-/// world-space result matches. Dropping the rotation would silently ship a
-/// scene that is upside-down relative to every other viewer, with nothing
-/// else in the file to hint at it — hence this test.
 #[test]
 fn node_carries_the_ply_to_gltf_rotation() {
     let (json, _) = split_glb(&write_to_vec(&sample_splats(0)));
@@ -104,13 +92,8 @@ fn node_carries_the_ply_to_gltf_rotation() {
         .iter()
         .map(|v| v.as_f64().expect("float"))
         .collect();
-    // glTF quaternions are [x, y, z, w]. 180 degrees about Z is
-    // (0, 0, sin 90, cos 90) = (0, 0, 1, 0).
     assert_eq!(rotation, vec![0.0, 0.0, 1.0, 0.0], "180 degrees about Z");
 
-    // Spell the rotation out as a matrix so the test fails on a quaternion
-    // that is merely unit-length rather than the one we mean: R * (x, y, z)
-    // must be (-x, -y, z).
     let (x, y, z, w) = (
         rotation[0] as f32,
         rotation[1] as f32,
@@ -118,7 +101,6 @@ fn node_carries_the_ply_to_gltf_rotation() {
         rotation[3] as f32,
     );
     let v = [1.0f32, 2.0, 3.0];
-    // q * v * q^-1 for a unit quaternion.
     let t = [
         2.0 * (y * v[2] - z * v[1]),
         2.0 * (z * v[0] - x * v[2]),
@@ -171,7 +153,6 @@ fn sh_degrees_are_complete_and_cumulative() {
             .filter(|k| k.starts_with("KHR_gaussian_splatting:SH_DEGREE_"))
             .count();
         assert_eq!(sh_count, expected, "degree {degree} SH attribute count");
-        // Every degree up to `degree` must be fully present.
         for d in 0..=degree {
             for m in 0..(2 * d + 1) {
                 let key = format!("KHR_gaussian_splatting:SH_DEGREE_{d}_COEF_{m}");
@@ -225,7 +206,6 @@ fn accessors_cover_the_bin_chunk_and_decode_correctly() {
         }
     }
 
-    // Scales are exponentiated out of log domain and must be non-negative.
     let scales = read_floats(
         attrs["KHR_gaussian_splatting:SCALE"]
             .as_u64()
@@ -240,7 +220,6 @@ fn accessors_cover_the_bin_chunk_and_decode_correctly() {
         }
     }
 
-    // Opacity is sigmoid-decoded out of logit space.
     let opacity = read_floats(
         attrs["KHR_gaussian_splatting:OPACITY"]
             .as_u64()
@@ -253,9 +232,6 @@ fn accessors_cover_the_bin_chunk_and_decode_correctly() {
     }
 }
 
-/// glTF 2.0 core requires `min`/`max` on accessors referenced by POSITION.
-/// (Not in the brief's tests; added after comparing against splat-transform's
-/// own GLB output, which includes them.)
 #[test]
 fn position_accessor_declares_bounds() {
     let splats = sample_splats(0);

@@ -14,15 +14,15 @@ pub enum Variant {
 impl Variant {
     pub fn colmap_spec(self) -> &'static str {
         match self {
-            Self::Cuda => "colmap=*=gpu*",
-            Self::Cpu => "colmap=*=cpu*",
+            Self::Cuda => "colmap>=4.1=cuda*",
+            Self::Cpu => "colmap>=4.1=cpu*",
         }
     }
 
-    pub fn glomap_spec(self) -> &'static str {
+    pub fn runtime_specs(self) -> [&'static str; 2] {
         match self {
-            Self::Cuda => "glomap=*=cuda*",
-            Self::Cpu => "glomap=*=cpu*",
+            Self::Cuda => ["libfaiss=*=cuda*openblas*", "openimageio"],
+            Self::Cpu => ["libfaiss=*=cpu_openblas*", "openimageio"],
         }
     }
 
@@ -209,7 +209,7 @@ fn solve_env(
     progress: &mut dyn FnMut(String),
 ) -> Result<(), InstallError> {
     progress(format!(
-        "Solving COLMAP ({} build) + GLOMAP from conda-forge…",
+        "Solving COLMAP ({} build) from conda-forge…",
         variant.label()
     ));
     let mut child = Command::new(dest.join("micromamba"))
@@ -217,12 +217,8 @@ fn solve_env(
         .arg(dest.join("mamba"))
         .arg("-p")
         .arg(dest.join("env"))
-        .args([
-            "-c",
-            "conda-forge",
-            variant.colmap_spec(),
-            variant.glomap_spec(),
-        ])
+        .args(["-c", "conda-forge", variant.colmap_spec()])
+        .args(variant.runtime_specs())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -289,27 +285,26 @@ fn solve_env(
 fn link_and_verify(dest: &Path) -> Result<(), InstallError> {
     let bin = dest.join("bin");
     std::fs::create_dir_all(&bin)?;
-    for name in ["colmap", "glomap"] {
-        let link = bin.join(name);
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(dest.join("env/bin").join(name), &link)?;
-    }
-    for name in ["colmap", "glomap"] {
-        let ok = Command::new(bin.join(name))
-            .arg("--help")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            for cleanup in ["colmap", "glomap"] {
-                let _ = std::fs::remove_file(bin.join(cleanup));
-            }
-            return Err(InstallError::Verify(format!("{name} --help failed")));
+    let link = bin.join("colmap");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(dest.join("env/bin/colmap"), &link)?;
+    let _ = std::fs::remove_file(bin.join("glomap"));
+
+    match crate::discover::colmap_capability(&link) {
+        crate::discover::ColmapCapability::GlobalMapper => Ok(()),
+        crate::discover::ColmapCapability::TooOld => {
+            let _ = std::fs::remove_file(&link);
+            Err(InstallError::Verify(
+                "the installed COLMAP has no global_mapper command".to_owned(),
+            ))
+        }
+        crate::discover::ColmapCapability::Unusable { detail } => {
+            let _ = std::fs::remove_file(&link);
+            Err(InstallError::Verify(format!(
+                "the installed COLMAP could not run: {detail}"
+            )))
         }
     }
-    Ok(())
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -329,11 +324,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn variant_specs_match_script_globs() {
-        assert_eq!(Variant::Cuda.colmap_spec(), "colmap=*=gpu*");
-        assert_eq!(Variant::Cpu.colmap_spec(), "colmap=*=cpu*");
-        assert_eq!(Variant::Cuda.glomap_spec(), "glomap=*=cuda*");
-        assert_eq!(Variant::Cpu.glomap_spec(), "glomap=*=cpu*");
+    fn variant_specs_pin_a_colmap_with_the_global_mapper() {
+        assert_eq!(Variant::Cuda.colmap_spec(), "colmap>=4.1=cuda*");
+        assert_eq!(Variant::Cpu.colmap_spec(), "colmap>=4.1=cpu*");
+    }
+
+    #[test]
+    fn runtime_specs_cover_colmaps_undeclared_libraries() {
+        for variant in [Variant::Cuda, Variant::Cpu] {
+            let specs = variant.runtime_specs();
+            assert!(
+                specs.iter().any(|s| s.starts_with("libfaiss")),
+                "{variant:?} must pull libfaiss explicitly"
+            );
+            assert!(
+                specs.contains(&"openimageio"),
+                "{variant:?} must pull OpenImageIO explicitly"
+            );
+            assert!(
+                specs.iter().all(|s| !s.contains("mkl")),
+                "{variant:?} must avoid the MKL faiss builds: {specs:?}"
+            );
+        }
+        assert!(Variant::Cpu.runtime_specs()[0].contains("cpu"));
     }
 
     #[test]
@@ -450,15 +463,71 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let env_bin = tmp.path().join("env/bin");
         std::fs::create_dir_all(&env_bin).unwrap();
-        for name in ["colmap", "glomap"] {
-            let target = env_bin.join(name);
-            std::fs::write(&target, "#!/bin/sh\nexit 1\n").unwrap();
-            make_executable(&target);
-        }
+        let target = env_bin.join("colmap");
+        std::fs::write(&target, "#!/bin/sh\nexit 1\n").unwrap();
+        make_executable(&target);
         let err = link_and_verify(tmp.path()).unwrap_err();
         assert!(matches!(err, InstallError::Verify(_)));
         assert!(!tmp.path().join("bin/colmap").exists());
-        assert!(!tmp.path().join("bin/glomap").exists());
+    }
+
+    #[test]
+    fn a_colmap_that_cannot_load_its_libraries_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_bin = tmp.path().join("env/bin");
+        std::fs::create_dir_all(&env_bin).unwrap();
+        let target = env_bin.join("colmap");
+        std::fs::write(
+            &target,
+            "#!/bin/sh\necho 'colmap: error while loading shared libraries: \
+             libfaiss.so: cannot open shared object file' >&2\nexit 127\n",
+        )
+        .unwrap();
+        make_executable(&target);
+
+        let err = link_and_verify(tmp.path()).unwrap_err();
+        assert!(
+            matches!(&err, InstallError::Verify(msg) if msg.contains("libfaiss.so")),
+            "the loader error is the whole diagnosis; got {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_colmap_without_the_global_mapper_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_bin = tmp.path().join("env/bin");
+        std::fs::create_dir_all(&env_bin).unwrap();
+        let target = env_bin.join("colmap");
+        std::fs::write(&target, "#!/bin/sh\necho '  hierarchical_mapper'\nexit 0\n").unwrap();
+        make_executable(&target);
+
+        let err = link_and_verify(tmp.path()).unwrap_err();
+        assert!(
+            matches!(&err, InstallError::Verify(msg) if msg.contains("global_mapper")),
+            "got {err:?}"
+        );
+        assert!(!tmp.path().join("bin/colmap").exists());
+    }
+
+    #[test]
+    fn a_stale_glomap_symlink_is_cleared_on_reinstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_bin = tmp.path().join("env/bin");
+        std::fs::create_dir_all(&env_bin).unwrap();
+        let target = env_bin.join("colmap");
+        std::fs::write(
+            &target,
+            "#!/bin/sh\nif [ \"$1\" = help ]; then echo '  global_mapper'; fi\nexit 0\n",
+        )
+        .unwrap();
+        make_executable(&target);
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("glomap"), "leftover").unwrap();
+
+        link_and_verify(tmp.path()).unwrap();
+        assert!(tmp.path().join("bin/colmap").exists());
+        assert!(!bin.join("glomap").exists());
     }
 
     #[test]
@@ -466,11 +535,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let env_bin = tmp.path().join("env/bin");
         std::fs::create_dir_all(&env_bin).unwrap();
-        for name in ["colmap", "glomap"] {
-            let target = env_bin.join(name);
-            std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
-            make_executable(&target);
-        }
+        let target = env_bin.join("colmap");
+        std::fs::write(
+            &target,
+            "#!/bin/sh\nif [ \"$1\" = help ]; then echo '  global_mapper'; fi\nexit 0\n",
+        )
+        .unwrap();
+        make_executable(&target);
         link_and_verify(tmp.path()).unwrap();
         assert!(tmp.path().join("bin/colmap").exists());
     }

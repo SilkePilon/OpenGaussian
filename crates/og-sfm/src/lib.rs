@@ -9,7 +9,6 @@ pub mod runner;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SfmBinaries {
     pub colmap: PathBuf,
-    pub glomap: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,10 +49,13 @@ pub struct SfmResult {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SfmError {
-    #[error(
-        "COLMAP/GLOMAP binaries not found; set $OPENGAUSSIAN_SFM_DIR or run scripts/fetch-sfm.sh"
-    )]
+    #[error("COLMAP not found; set $OPENGAUSSIAN_SFM_DIR or run scripts/fetch-sfm.sh")]
     BinariesNotFound,
+    #[error(
+        "this COLMAP has no global mapper — install COLMAP 4.0 or newer \
+         (the GLOMAP pipeline moved into COLMAP and the standalone tool is retired)"
+    )]
+    ColmapTooOld,
     #[error("too few images registered: {registered} of {total}")]
     TooFewRegistered { registered: u32, total: u32 },
     #[error("{phase} failed:\n{stderr_tail}")]

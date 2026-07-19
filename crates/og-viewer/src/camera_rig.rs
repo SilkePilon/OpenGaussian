@@ -5,7 +5,7 @@ const PITCH_LIMIT: f32 = 89.0 * std::f32::consts::PI / 180.0;
 
 const MIN_DISTANCE: f32 = 0.01;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CameraRig {
     pub target: Vec3,
     pub distance: f32,

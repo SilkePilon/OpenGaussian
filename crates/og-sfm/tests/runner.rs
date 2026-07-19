@@ -84,15 +84,23 @@ struct StubEnv {
     call_log: PathBuf,
 }
 
+const PROBE: &str = "#!/bin/sh\nif [ \"$1\" = help ]; then echo '  global_mapper'; exit 0; fi\n";
+
 fn write_exec(path: &Path, content: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, content).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn colmap_stub_script(call_log: &Path) -> String {
+fn colmap_stub_script(call_log: &Path, fixture_dir: &Path) -> String {
     format!(
         r#"#!/bin/sh
+# `help` is the capability probe, not a pipeline step, so it stays out of the
+# call log the assertions count.
+if [ "$1" = "help" ]; then
+  echo "  global_mapper"
+  exit 0
+fi
 echo "colmap $*" >> "{log}"
 case "$1" in
   feature_extractor)
@@ -109,34 +117,26 @@ case "$1" in
   exhaustive_matcher)
     echo "I20260716 13:05:07.835438 1 pairing.cc:201] Matching block [1/1, 1/1]" >&2
     ;;
+  global_mapper)
+    out=""
+    prev=""
+    for a in "$@"; do
+      [ "$prev" = "--output_path" ] && out="$a"
+      prev="$a"
+    done
+    if [ -z "$out" ]; then
+      echo "global_mapper stub: no --output_path given" >&2
+      exit 2
+    fi
+    mkdir -p "$out/0"
+    cp "{fix}/images.bin" "{fix}/cameras.bin" "{fix}/points3D.bin" "$out/0/"
+    echo "global mapping done"
+    ;;
   *)
     echo "unexpected colmap subcommand: $1" >&2
     exit 2
     ;;
 esac
-exit 0
-"#,
-        log = call_log.display()
-    )
-}
-
-fn glomap_stub_script(call_log: &Path, fixture_dir: &Path) -> String {
-    format!(
-        r#"#!/bin/sh
-echo "glomap $*" >> "{log}"
-out=""
-prev=""
-for a in "$@"; do
-  [ "$prev" = "--output_path" ] && out="$a"
-  prev="$a"
-done
-if [ -z "$out" ]; then
-  echo "glomap stub: no --output_path given" >&2
-  exit 2
-fi
-mkdir -p "$out/0"
-cp "{fix}/images.bin" "{fix}/cameras.bin" "{fix}/points3D.bin" "$out/0/"
-echo "glomap mapping done"
 exit 0
 "#,
         log = call_log.display(),
@@ -160,9 +160,7 @@ fn stub_env(n_images: usize, registered: usize) -> StubEnv {
     fs::write(fixture_dir.join("points3D.bin"), points3d_bin()).unwrap();
 
     let colmap = root.join("bin/colmap");
-    let glomap = root.join("bin/glomap");
-    write_exec(&colmap, &colmap_stub_script(&call_log));
-    write_exec(&glomap, &glomap_stub_script(&call_log, &fixture_dir));
+    write_exec(&colmap, &colmap_stub_script(&call_log, &fixture_dir));
 
     let images_dir = root.join("images");
     fs::create_dir_all(&images_dir).unwrap();
@@ -172,7 +170,7 @@ fn stub_env(n_images: usize, registered: usize) -> StubEnv {
     fs::write(images_dir.join("notes.txt"), b"not an image").unwrap();
 
     StubEnv {
-        bins: SfmBinaries { colmap, glomap },
+        bins: SfmBinaries { colmap },
         images_dir,
         database: root.join("db.db"),
         sparse_out: root.join("sparse"),
@@ -257,7 +255,7 @@ async fn happy_path_emits_phases_progress_and_result() {
             .any(|l| l.contains("starting feature extraction on stdout"))
     );
     assert!(logs.iter().any(|l| l.contains("Processed file [2/3]")));
-    assert!(logs.iter().any(|l| l.contains("glomap mapping done")));
+    assert!(logs.iter().any(|l| l.contains("global mapping done")));
 
     let calls = fs::read_to_string(&env.call_log).unwrap();
     let lines: Vec<&str> = calls.lines().collect();
@@ -273,7 +271,12 @@ async fn happy_path_emits_phases_progress_and_result() {
     );
     assert!(lines[1].starts_with("colmap sequential_matcher"));
     assert!(lines[1].contains(&format!("--database_path {}", env.database.display())));
-    assert!(lines[2].starts_with("glomap mapper"));
+    assert!(
+        lines[2].starts_with("colmap global_mapper"),
+        "mapping must run COLMAP's global mapper, not the retired glomap binary: {}",
+        lines[2]
+    );
+    assert!(lines[2].contains(&format!("--image_path {}", env.images_dir.display())));
     assert!(lines[2].contains(&format!("--output_path {}", env.sparse_out.display())));
 }
 
@@ -296,10 +299,12 @@ async fn failing_process_reports_phase_and_stderr_tail() {
     let env = stub_env(3, 3);
     write_exec(
         &env.bins.colmap,
-        "#!/bin/sh\n\
-         echo \"E0716 feature_extraction.cc:100] could not open database\" >&2\n\
-         echo \"E0716 misc.cc:10] fatal: giving up\" >&2\n\
-         exit 1\n",
+        &format!(
+            "{PROBE}\
+             echo \"E0716 feature_extraction.cc:100] could not open database\" >&2\n\
+             echo \"E0716 misc.cc:10] fatal: giving up\" >&2\n\
+             exit 1\n"
+        ),
     );
 
     let (result, _) = run_with_events(&env, Matcher::Sequential, CancellationToken::new()).await;
@@ -320,12 +325,39 @@ async fn failing_process_reports_phase_and_stderr_tail() {
 }
 
 #[tokio::test]
+async fn a_colmap_without_the_global_mapper_is_refused_before_anything_runs() {
+    let env = stub_env(3, 3);
+    write_exec(
+        &env.bins.colmap,
+        &format!(
+            "#!/bin/sh\n\
+             echo \"colmap $*\" >> \"{log}\"\n\
+             if [ \"$1\" = help ]; then echo '  hierarchical_mapper'; exit 0; fi\n\
+             exit 0\n",
+            log = env.call_log.display()
+        ),
+    );
+
+    let (result, _) = run_with_events(&env, Matcher::Sequential, CancellationToken::new()).await;
+    assert!(
+        matches!(result, Err(SfmError::ColmapTooOld)),
+        "got {result:?}"
+    );
+
+    let calls = fs::read_to_string(&env.call_log).unwrap_or_default();
+    assert!(
+        !calls.contains("feature_extractor"),
+        "no pipeline step may run against an unusable COLMAP; calls:\n{calls}"
+    );
+}
+
+#[tokio::test]
 async fn cancel_kills_child_promptly() {
     let env = stub_env(3, 3);
     write_exec(
         &env.bins.colmap,
         &format!(
-            "#!/bin/sh\necho $$ > \"{pid}\"\nexec sleep 30\n",
+            "{PROBE}echo $$ > \"{pid}\"\nexec sleep 30\n",
             pid = env.call_log.with_file_name("stub.pid").display()
         ),
     );
@@ -362,7 +394,7 @@ async fn cancel_wins_over_stalled_event_receiver() {
     write_exec(
         &env.bins.colmap,
         &format!(
-            "#!/bin/sh\n\
+            "{PROBE}\
              echo $$ > \"{pid}\"\n\
              echo \"line one fills the channel\"\n\
              echo \"line two blocks the sender\"\n\

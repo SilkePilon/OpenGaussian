@@ -91,9 +91,11 @@ async fn training_and_viewer_progress_concurrently() {
                 continue;
             };
             let scene = SceneInput {
+                grade: Default::default(),
                 splats: Some(&splats),
                 points: &points,
                 frusta: &frusta,
+                lines: &[],
                 show_overlay: overlay,
             };
             match viewer

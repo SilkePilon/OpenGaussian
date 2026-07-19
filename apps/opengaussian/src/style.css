@@ -21,6 +21,15 @@
   background: alpha(@accent_bg_color, 0.08);
 }
 
+.stat-tile {
+  padding: 10px 12px;
+  min-width: 120px;
+}
+
+.stat-tile .title-3 {
+  font-feature-settings: "tnum";
+}
+
 @keyframes thumb-in {
   from { opacity: 0; }
   to { opacity: 1; }
@@ -28,4 +37,10 @@
 
 .thumb-in {
   animation: thumb-in 250ms ease-out;
+}
+
+.timeline-bar {
+  padding: 6px 12px;
+  border-top: 1px solid alpha(currentColor, 0.12);
+  background-color: alpha(currentColor, 0.04);
 }

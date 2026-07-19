@@ -10,6 +10,7 @@ gstreamer = { workspace = true }
 gstreamer-app = { workspace = true }
 image = { workspace = true }
 rayon = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 zip = { workspace = true }

@@ -265,9 +265,58 @@ pub fn load_sparse(sparse0: &Path) -> anyhow::Result<SparseScene> {
 
 const FRUSTUM_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ThickVertex {
+    pos: [f32; 3],
+    color: [f32; 3],
+    other: [f32; 3],
+    side: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct OverlayUniforms {
+    view_proj: [f32; 16],
+    params: [f32; 4],
+}
+
+pub(crate) const THICK_LINE_PX: f32 = 3.5;
+
+pub(crate) fn thick_line_quads(lines: &[PointVertex]) -> Vec<ThickVertex> {
+    let mut out = Vec::with_capacity(lines.len() / 2 * 6);
+    for pair in lines.chunks_exact(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let corner = |at: PointVertex, other: PointVertex, side: f32| ThickVertex {
+            pos: at.pos,
+            color: at.color,
+            other: other.pos,
+            side,
+        };
+        out.extend([
+            corner(a, b, 1.0),
+            corner(a, b, -1.0),
+            corner(b, a, -1.0),
+            corner(a, b, 1.0),
+            corner(b, a, -1.0),
+            corner(b, a, 1.0),
+        ]);
+    }
+    out
+}
+
+pub(crate) struct OverlayScene<'a> {
+    pub points: &'a [PointVertex],
+    pub frusta: &'a [FrustumLines],
+    pub lines: &'a [PointVertex],
+    pub view_proj: Mat4,
+    pub viewport: (u32, u32),
+}
+
 pub(crate) struct OverlayPipeline {
     point_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    thick_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -280,7 +329,7 @@ impl OverlayPipeline {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("og-viewer overlay uniforms"),
-            size: std::mem::size_of::<Mat4>() as u64,
+            size: std::mem::size_of::<OverlayUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -346,9 +395,45 @@ impl OverlayPipeline {
             })
         };
 
+        let thick_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("og-viewer overlay thick line pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_thick"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ThickVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x3,
+                        2 => Float32x3,
+                        3 => Float32
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
             point_pipeline: make_pipeline(wgpu::PrimitiveTopology::PointList),
             line_pipeline: make_pipeline(wgpu::PrimitiveTopology::LineList),
+            thick_pipeline,
             uniform,
             bind_group,
         }
@@ -359,15 +444,25 @@ impl OverlayPipeline {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'_>,
-        points: &[PointVertex],
-        frusta: &[FrustumLines],
-        view_proj: Mat4,
+        scene: OverlayScene<'_>,
     ) {
-        queue.write_buffer(
-            &self.uniform,
-            0,
-            bytemuck::cast_slice(&view_proj.to_cols_array()),
-        );
+        let OverlayScene {
+            points,
+            frusta,
+            lines,
+            view_proj,
+            viewport,
+        } = scene;
+        let uniforms = OverlayUniforms {
+            view_proj: view_proj.to_cols_array(),
+            params: [
+                viewport.0.max(1) as f32,
+                viewport.1.max(1) as f32,
+                THICK_LINE_PX,
+                0.0,
+            ],
+        };
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
 
         pass.set_bind_group(0, &self.bind_group, &[]);
 
@@ -400,6 +495,18 @@ impl OverlayPipeline {
             pass.set_vertex_buffer(0, vbuf.slice(..));
             pass.draw(0..line_verts.len() as u32, 0..1);
         }
+
+        if !lines.is_empty() {
+            let quads = thick_line_quads(lines);
+            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("og-viewer overlay lines"),
+                contents: bytemuck::cast_slice(&quads),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            pass.set_pipeline(&self.thick_pipeline);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.draw(0..quads.len() as u32, 0..1);
+        }
     }
 }
 
@@ -413,6 +520,33 @@ mod tests {
         f.verts
             .iter()
             .any(|w| Vec3::from(*w).distance(Vec3::from(v)) < EPS)
+    }
+
+    #[test]
+    fn thick_lines_become_two_triangles_per_segment() {
+        let line = [
+            PointVertex {
+                pos: [0.0, 0.0, 0.0],
+                color: [1.0, 0.0, 0.0],
+            },
+            PointVertex {
+                pos: [1.0, 0.0, 0.0],
+                color: [1.0, 0.0, 0.0],
+            },
+        ];
+        let quads = thick_line_quads(&line);
+        assert_eq!(quads.len(), 6);
+        assert!(quads.iter().all(|v| v.color == [1.0, 0.0, 0.0]));
+        assert_eq!(quads.iter().filter(|v| v.side > 0.0).count(), 3);
+        assert_eq!(quads.iter().filter(|v| v.side < 0.0).count(), 3);
+        for v in &quads {
+            assert_ne!(v.pos, v.other, "each vertex knows the other end");
+        }
+        assert!(thick_line_quads(&[]).is_empty());
+        assert!(
+            thick_line_quads(&line[..1]).is_empty(),
+            "an odd vertex has no segment"
+        );
     }
 
     #[test]

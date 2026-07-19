@@ -141,7 +141,7 @@ fn build_choose_page(
             cuda.set_active(preselected == Variant::Cuda);
             let cuda_row = adw::ActionRow::builder()
                 .title("NVIDIA GPU (CUDA build)")
-                .subtitle("SIFT and bundle adjustment run on the GPU — ~1 GB download")
+                .subtitle("SIFT and bundle adjustment run on the GPU — ~2 GB download")
                 .activatable_widget(&cuda)
                 .build();
             cuda_row.add_prefix(&cuda);
@@ -150,7 +150,7 @@ fn build_choose_page(
             cpu.set_active(preselected == Variant::Cpu);
             let cpu_row = adw::ActionRow::builder()
                 .title("CPU build")
-                .subtitle("Works everywhere — ~400 MB download")
+                .subtitle("Works everywhere — ~2 GB download")
                 .activatable_widget(&cpu)
                 .build();
             cpu_row.add_prefix(&cpu);
@@ -163,7 +163,7 @@ fn build_choose_page(
                 &adw::ActionRow::builder()
                     .title("CPU build with OpenGL GPU acceleration")
                     .subtitle(format!(
-                        "SIFT runs on your discrete GPU ({driver}) via DRI_PRIME — ~400 MB download"
+                        "SIFT runs on your discrete GPU ({driver}) via DRI_PRIME — ~2 GB download"
                     ))
                     .build(),
             );
@@ -172,7 +172,7 @@ fn build_choose_page(
             list.append(
                 &adw::ActionRow::builder()
                     .title("CPU build")
-                    .subtitle("~400 MB download")
+                    .subtitle("~2 GB download")
                     .build(),
             );
         }
@@ -198,8 +198,8 @@ fn build_choose_page(
             meta.variant,
             dest.display()
         ),
-        None => "Pose recovery needs the COLMAP and GLOMAP tools. \
-                 OpenGaussian can download them for you."
+        None => "Pose recovery needs COLMAP 4.1 or newer, which carries the \
+                 global mapper. OpenGaussian can download it for you."
             .to_owned(),
     };
     if std::env::var_os("OPENGAUSSIAN_SFM_DIR").is_some() {

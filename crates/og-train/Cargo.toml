@@ -13,6 +13,7 @@ brush-serde = { workspace = true }
 burn = { workspace = true }
 burn-wgpu = { workspace = true }
 glam = { workspace = true }
+rayon = { workspace = true }
 og-io = { path = "../og-io" }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

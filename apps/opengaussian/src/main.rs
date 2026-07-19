@@ -1,12 +1,16 @@
 mod app;
 mod chart_data;
 mod gpu_mem;
+mod grading;
 mod metrics_chart;
 mod recents;
+mod render_job;
 mod sfm_installer;
 mod splat_editor;
 mod stages;
+mod stat_tile;
 mod step_indicator;
+mod timeline;
 mod viewer_window;
 mod viewport;
 mod welcome;

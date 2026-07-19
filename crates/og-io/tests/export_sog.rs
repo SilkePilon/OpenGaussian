@@ -1,9 +1,3 @@
-//! SOG v2 writer tests.
-//!
-//! The round-trip tests decode the archive by hand rather than using a SOG
-//! reader, because a bug shared between a writer and its own reader would
-//! cancel out and pass.
-
 use std::io::{Cursor, Read};
 
 use og_io::export::SplatBuffers;
@@ -65,10 +59,6 @@ fn decode_webp(bytes: &[u8]) -> image::RgbaImage {
         .to_rgba8()
 }
 
-/// Decode the position texture back to world-space means, in texel order.
-///
-/// Texel order is the writer's Morton order, not the source order, so this is
-/// also how a test recovers which source splat landed in which texel.
 fn decode_means(archive: &[u8], count: usize) -> Vec<[f32; 3]> {
     let m = meta(archive);
     let lower = decode_webp(&read_entry(archive, "means_l.webp"));
@@ -142,8 +132,6 @@ fn positions_round_trip_within_tolerance() {
     let archive = write_to_vec(&splats);
     let decoded = decode_means(&archive, splats.means.len());
 
-    // Splats are Morton-reordered, so match each source point to its nearest
-    // decoded point rather than assuming index order.
     for want in &splats.means {
         let best = decoded
             .iter()
@@ -210,8 +198,6 @@ fn emits_sh_palette_for_higher_degrees() {
         assert_eq!(shn["files"][1], "shN_labels.webp");
         assert_eq!(shn["codebook"].as_array().expect("cb").len(), 256);
 
-        // The palette is the largest power of two at or below the splat
-        // count, capped at 65536; 64 splats give exactly 64 centroids.
         let clusters = shn["count"].as_u64().expect("count") as u32;
         assert_eq!(clusters, 64, "palette size for degree {degree}");
 
@@ -230,26 +216,6 @@ fn emits_sh_palette_for_higher_degrees() {
     }
 }
 
-/// End-to-end check that the labels the writer emits are (nearly always) the
-/// nearest centroids to the splats they belong to.
-///
-/// This asserts a high-agreement *threshold*, not exact equality. The writer
-/// sizes its palette as the largest power of two at or below the splat count,
-/// so 700 splats get 512 centroids: real k-means, where a centroid is an
-/// average of several splats rather than a copy of one, and the inverted-file
-/// index genuinely approximates — a point need not share a coarse group with
-/// its true nearest centroid. Demanding exact agreement here would be
-/// demanding that an approximate index never approximate.
-///
-/// (A power-of-two fixture such as 512 splats would still agree exactly, since
-/// the palette would then hold one centroid per splat. That is precisely the
-/// degenerate regime this test must avoid: it would pass without exercising
-/// any clustering.)
-///
-/// The threshold matches `ivf_nearest_matches_brute_force` in
-/// `src/export/sog.rs`, which bounds the index's error directly. 512 clusters
-/// over SH_COARSE_GROUPS (256) groups also keeps the coarse index fully split,
-/// so this walks the multi-member-group path.
 #[test]
 fn emitted_labels_are_nearest_centroids() {
     let splats = sample_splats_n(3, 700);
@@ -286,10 +252,6 @@ fn emitted_labels_are_nearest_centroids() {
     };
     let all: Vec<Vec<f32>> = (0..cluster_count).map(centroid_vec).collect();
 
-    // Splats are Morton-reordered, so recover texel -> source index by
-    // matching decoded positions against the (distinct, well-separated)
-    // source means. Anything else compares a texel's label against the wrong
-    // point's SH vector.
     let decoded = decode_means(&archive, total);
     let mut source_of = vec![usize::MAX; total];
     let mut used = vec![false; total];
@@ -347,10 +309,6 @@ fn sh_palette_approximates_input() {
     let centroids = decode_webp(&read_entry(&archive, "shN_centroids.webp"));
     let labels = decode_webp(&read_entry(&archive, "shN_labels.webp"));
 
-    // Every splat's reconstruction should be near *some* input vector. 64 is
-    // a power of two, so the palette policy gives 64 splats 64 centroids and
-    // each reconstruction is in fact near its own splat; the assertion is
-    // written against the weaker property so it survives a fixture resize.
     let lw = labels.width() as usize;
     let mut worst = 0.0f32;
     for i in 0..splats.means.len() {

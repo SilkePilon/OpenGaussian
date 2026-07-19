@@ -5,7 +5,6 @@ pub mod images;
 pub mod sharpness;
 pub mod video;
 
-/// Back-compat alias: the SPZ writer used to live at `og_io::spz`.
 pub use export::spz;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

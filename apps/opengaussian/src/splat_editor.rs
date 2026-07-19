@@ -58,6 +58,16 @@ impl SelectionState {
         self.selected.fill(false);
     }
 
+    pub fn select_mask(&mut self, flags: &[bool]) -> usize {
+        assert_eq!(flags.len(), self.means.len(), "mask length mismatch");
+        let mut selected = 0;
+        for (i, flag) in flags.iter().enumerate() {
+            self.selected[i] = *flag && self.alive[i];
+            selected += usize::from(self.selected[i]);
+        }
+        selected
+    }
+
     pub fn delete_selection(&mut self) -> bool {
         let doomed: Vec<u32> = self
             .selected
@@ -226,6 +236,32 @@ mod tests {
         assert_eq!(s.splat_count(), 10);
         assert!(!s.has_edits());
         assert!(!s.undo());
+    }
+
+    #[test]
+    fn select_mask_replaces_the_selection() {
+        let mut s = grid_state();
+        let mut flags = vec![false; 10];
+        flags[2] = true;
+        flags[7] = true;
+        assert_eq!(s.select_mask(&flags), 2);
+        assert_eq!(s.selection_len(), 2);
+        assert_eq!(s.select_mask(&[false; 10]), 0);
+    }
+
+    #[test]
+    fn select_mask_skips_already_deleted_splats() {
+        let mut s = grid_state();
+        let mut doomed = vec![false; 10];
+        doomed[0] = true;
+        s.select_mask(&doomed);
+        assert!(s.delete_selection());
+
+        assert_eq!(
+            s.select_mask(&[true; 10]),
+            9,
+            "the deleted splat must not come back as a selection"
+        );
     }
 
     #[test]

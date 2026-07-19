@@ -60,15 +60,19 @@ pub fn x_domain(series: &[&RingSeries]) -> Option<(u32, u32)> {
     range
 }
 
-pub fn normalize(points: &[(u32, f32)], x_min: u32, x_max: u32) -> Vec<(f32, f32)> {
-    if points.is_empty() {
-        return Vec::new();
-    }
+pub fn y_domain(points: &[(u32, f32)]) -> Option<(f32, f32)> {
     let (mut y_min, mut y_max) = (f32::INFINITY, f32::NEG_INFINITY);
     for &(_, v) in points {
         y_min = y_min.min(v);
         y_max = y_max.max(v);
     }
+    (y_min <= y_max).then_some((y_min, y_max))
+}
+
+pub fn normalize(points: &[(u32, f32)], x_min: u32, x_max: u32) -> Vec<(f32, f32)> {
+    let Some((y_min, y_max)) = y_domain(points) else {
+        return Vec::new();
+    };
     let x_span = x_max.saturating_sub(x_min) as f32;
     let y_span = y_max - y_min;
     points
@@ -196,6 +200,16 @@ mod tests {
         let b = RingSeries::new(4);
         assert_eq!(x_domain(&[&a, &b]), None);
         assert_eq!(x_domain(&[]), None);
+    }
+
+    #[test]
+    fn y_domain_spans_the_values() {
+        assert_eq!(
+            y_domain(&[(0, 3.0), (1, -1.0), (2, 7.5)]),
+            Some((-1.0, 7.5))
+        );
+        assert_eq!(y_domain(&[(0, 2.0)]), Some((2.0, 2.0)));
+        assert_eq!(y_domain(&[]), None);
     }
 
     #[test]

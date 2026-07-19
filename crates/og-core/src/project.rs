@@ -103,6 +103,9 @@ impl Project {
     pub fn database_path(&self) -> PathBuf {
         self.dir.join("colmap.db")
     }
+    pub fn camera_file(&self) -> PathBuf {
+        self.dir.join("camera.json")
+    }
 
     pub fn delete_artifacts(dir: &Path) -> std::io::Result<()> {
         fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
@@ -111,7 +114,13 @@ impl Project {
                 _ => Ok(()),
             }
         }
-        for file in ["project.json", "project.json.tmp", "colmap.db"] {
+        for file in [
+            "project.json",
+            "project.json.tmp",
+            "colmap.db",
+            "camera.json",
+            "camera.json.tmp",
+        ] {
             ignore_missing(std::fs::remove_file(dir.join(file)))?;
         }
         for subdir in ["images", "sparse", "checkpoints"] {

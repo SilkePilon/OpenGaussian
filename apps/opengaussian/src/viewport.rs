@@ -8,7 +8,7 @@ use brush_render::camera::Camera;
 use glib::clone;
 use og_train::{SplatView, Splats};
 use og_viewer::selection::ScreenShape;
-use og_viewer::{CameraRig, FrustumLines, PointVertex, RgbaFrame, SceneInput, Viewer};
+use og_viewer::{CameraRig, FrustumLines, Grade, PointVertex, RgbaFrame, SceneInput, Viewer};
 
 use crate::splat_editor::SelectMode;
 use std::cell::{Cell, RefCell};
@@ -30,7 +30,10 @@ struct RenderRequest {
     splats: Option<Splats>,
     points: Arc<Vec<PointVertex>>,
     frusta: Arc<Vec<FrustumLines>>,
+    lines: Arc<Vec<PointVertex>>,
     show_overlay: bool,
+    grade: Grade,
+    reply: Option<tokio::sync::oneshot::Sender<Result<RgbaFrame, String>>>,
 }
 
 enum RenderEvent {
@@ -56,6 +59,7 @@ mod imp {
         pub burn_device: RefCell<Option<burn_wgpu::WgpuDevice>>,
         pub points: RefCell<Arc<Vec<PointVertex>>>,
         pub frusta: RefCell<Arc<Vec<FrustumLines>>>,
+        pub camera_path: RefCell<Arc<Vec<PointVertex>>>,
         pub show_points: Cell<bool>,
         pub show_frusta: Cell<bool>,
         pub show_splats: Cell<bool>,
@@ -72,6 +76,9 @@ mod imp {
         pub tool_points: RefCell<Vec<(f64, f64)>>,
         pub edited_splats: RefCell<Option<Box<Splats>>>,
         pub shape_captured: RefCell<Option<ShapeCapturedCb>>,
+        pub grade: Cell<Grade>,
+        pub offscreen_busy: Cell<bool>,
+        pub camera_moved: RefCell<Option<Box<dyn Fn()>>>,
     }
 
     #[glib::object_subclass]
@@ -210,14 +217,20 @@ mod imp {
                                 splats: req.splats.as_ref(),
                                 points: &req.points,
                                 frusta: &req.frusta,
+                                lines: &req.lines,
                                 show_overlay: req.show_overlay,
+                                grade: req.grade,
                             };
-                            let event = match viewer
+                            let result = viewer
                                 .render_scene(scene, &camera, req.width, req.height)
                                 .await
-                            {
+                                .map_err(|e| format!("{e:#}"));
+                            if let Some(reply) = req.reply {
+                                let _ = reply.send(result.clone());
+                            }
+                            let event = match result {
                                 Ok(frame) => RenderEvent::Frame(frame),
-                                Err(e) => RenderEvent::RenderError(format!("{e:#}")),
+                                Err(e) => RenderEvent::RenderError(e),
                             };
                             if evt_tx.send(event).is_err() {
                                 break;
@@ -300,6 +313,7 @@ mod imp {
                         rig.fly(forward, right, up, dt);
                         self.rig.set(rig);
                         self.needs_render.set(true);
+                        self.notify_camera_moved();
                     }
                 }
             }
@@ -318,6 +332,9 @@ mod imp {
 
             let live_view =
                 self.splat_view.borrow().is_some() && self.edited_splats.borrow().is_none();
+            if self.offscreen_busy.get() {
+                return;
+            }
             if !(self.needs_render.get() || live_view) || self.in_flight.get() {
                 return;
             }
@@ -330,23 +347,7 @@ mod imp {
                 return;
             };
 
-            let splats = self
-                .show_splats
-                .get()
-                .then(|| {
-                    self.edited_splats
-                        .borrow()
-                        .as_deref()
-                        .cloned()
-                        .or_else(|| {
-                            self.splat_view
-                                .borrow()
-                                .as_ref()
-                                .and_then(|view| view.latest())
-                        })
-                        .or_else(|| self.debug_splats.borrow().as_deref().cloned())
-                })
-                .flatten();
+            let splats = self.current_splats();
             let points = if self.show_points.get() {
                 self.points.borrow().clone()
             } else {
@@ -357,7 +358,8 @@ mod imp {
             } else {
                 Arc::new(Vec::new())
             };
-            let show_overlay = !points.is_empty() || !frusta.is_empty();
+            let lines = self.camera_path.borrow().clone();
+            let show_overlay = !points.is_empty() || !frusta.is_empty() || !lines.is_empty();
             let request = RenderRequest {
                 rig: self.rig.get(),
                 width: w as u32,
@@ -365,12 +367,42 @@ mod imp {
                 splats,
                 points,
                 frusta,
+                lines,
                 show_overlay,
+                grade: self.grade.get(),
+                reply: None,
             };
             if tx.send(request).is_ok() {
                 self.in_flight.set(true);
                 self.needs_render.set(false);
                 self.last_request.set(Some(now));
+            }
+        }
+
+        pub(super) fn request_sender(&self) -> Option<mpsc::UnboundedSender<RenderRequest>> {
+            self.req_tx.borrow().clone()
+        }
+
+        pub(super) fn current_splats(&self) -> Option<Splats> {
+            if !self.show_splats.get() {
+                return None;
+            }
+            self.edited_splats
+                .borrow()
+                .as_deref()
+                .cloned()
+                .or_else(|| {
+                    self.splat_view
+                        .borrow()
+                        .as_ref()
+                        .and_then(|view| view.latest())
+                })
+                .or_else(|| self.debug_splats.borrow().as_deref().cloned())
+        }
+
+        pub(super) fn notify_camera_moved(&self) {
+            if let Some(cb) = self.camera_moved.borrow().as_ref() {
+                cb();
             }
         }
 
@@ -381,6 +413,7 @@ mod imp {
             rig.pan(dx / w, dy / h);
             self.rig.set(rig);
             self.needs_render.set(true);
+            self.notify_camera_moved();
         }
 
         fn setup_input(&self) {
@@ -406,6 +439,7 @@ mod imp {
                     rig.orbit(-dx * ORBIT_SPEED, dy * ORBIT_SPEED);
                     imp.rig.set(rig);
                     imp.needs_render.set(true);
+                    imp.notify_camera_moved();
                 }
             });
             orbit.connect_drag_end(clone!(
@@ -462,6 +496,7 @@ mod imp {
                     rig.zoom(-dy as f32 * ZOOM_SPEED);
                     imp.rig.set(rig);
                     imp.needs_render.set(true);
+                    imp.notify_camera_moved();
                     glib::Propagation::Stop
                 }
             ));
@@ -646,6 +681,12 @@ impl Viewport {
         self.imp().needs_render.set(true);
     }
 
+    pub fn set_camera_path(&self, lines: Vec<PointVertex>) {
+        let imp = self.imp();
+        *imp.camera_path.borrow_mut() = Arc::new(lines);
+        imp.needs_render.set(true);
+    }
+
     pub fn set_scene_overlay(&self, points: Vec<PointVertex>, frusta: Vec<FrustumLines>) {
         let imp = self.imp();
         *imp.points.borrow_mut() = Arc::new(points);
@@ -700,9 +741,6 @@ impl Viewport {
         imp.needs_render.set(true);
     }
 
-    /// Stop rendering splats without touching points/frusta. Used after a GPU
-    /// out-of-memory failure, when further splat draws on the poisoned device
-    /// would panic.
     pub fn clear_splat_view(&self) {
         let imp = self.imp();
         imp.splat_view.borrow_mut().take();
@@ -722,11 +760,76 @@ impl Viewport {
         *imp.frusta.borrow_mut() = Arc::new(Vec::new());
         imp.splat_view.borrow_mut().take();
         imp.debug_splats.borrow_mut().take();
+        *imp.camera_path.borrow_mut() = Arc::new(Vec::new());
         imp.needs_render.set(true);
     }
 
     pub fn burn_device(&self) -> Option<burn_wgpu::WgpuDevice> {
         self.imp().burn_device.borrow().clone()
+    }
+
+    pub fn rig(&self) -> CameraRig {
+        self.imp().rig.get()
+    }
+
+    pub fn set_rig(&self, rig: CameraRig) {
+        let imp = self.imp();
+        imp.rig.set(rig);
+        imp.needs_render.set(true);
+    }
+
+    pub fn connect_camera_moved(&self, f: impl Fn() + 'static) {
+        *self.imp().camera_moved.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn grade(&self) -> Grade {
+        self.imp().grade.get()
+    }
+
+    pub fn set_grade(&self, grade: Grade) {
+        let imp = self.imp();
+        if imp.grade.get() != grade {
+            imp.grade.set(grade);
+            imp.needs_render.set(true);
+        }
+    }
+
+    pub fn set_offscreen_busy(&self, busy: bool) {
+        let imp = self.imp();
+        imp.offscreen_busy.set(busy);
+        if !busy {
+            imp.needs_render.set(true);
+        }
+    }
+
+    pub async fn render_frame(
+        &self,
+        rig: CameraRig,
+        width: u32,
+        height: u32,
+    ) -> Result<RgbaFrame, String> {
+        let imp = self.imp();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let request = RenderRequest {
+            rig,
+            width,
+            height,
+            splats: imp.current_splats(),
+            points: Arc::new(Vec::new()),
+            frusta: Arc::new(Vec::new()),
+            lines: Arc::new(Vec::new()),
+            show_overlay: false,
+            grade: imp.grade.get(),
+            reply: Some(reply),
+        };
+        let Some(tx) = imp.request_sender() else {
+            return Err("the renderer is not running".to_owned());
+        };
+        tx.send(request)
+            .map_err(|_| "the render thread has stopped".to_owned())?;
+        answer
+            .await
+            .map_err(|_| "the render thread dropped the frame".to_owned())?
     }
 }
 

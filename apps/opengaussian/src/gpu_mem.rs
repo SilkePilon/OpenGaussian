@@ -5,10 +5,6 @@ pub fn total_vram_mb() -> Option<u64> {
     nvidia_query_mb("memory.total").or_else(|| drm_vram_mb(Path::new("/sys/class/drm")))
 }
 
-/// VRAM not currently claimed by other processes (compositor, browsers, …).
-/// The splat budget is sized from this rather than the card total, since a
-/// desktop session can easily hold back 1+ GB. Falls back to the total when
-/// no free-memory probe is available.
 pub fn available_vram_mb() -> Option<u64> {
     nvidia_query_mb("memory.free")
         .or_else(|| drm_free_vram_mb(Path::new("/sys/class/drm")))
@@ -17,7 +13,10 @@ pub fn available_vram_mb() -> Option<u64> {
 
 fn nvidia_query_mb(field: &str) -> Option<u64> {
     let output = Command::new("nvidia-smi")
-        .args([&format!("--query-gpu={field}"), "--format=csv,noheader,nounits"])
+        .args([
+            &format!("--query-gpu={field}"),
+            "--format=csv,noheader,nounits",
+        ])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -79,10 +78,6 @@ fn drm_free_vram_mb(drm_root: &Path) -> Option<u64> {
         .map(|bytes| bytes / (1024 * 1024))
 }
 
-// An 8 GB card dies around 1.5M splats (~190/GB all-in: params, Adam state,
-// gradients, densification transients, viewer buffers). 150/GB leaves ~20%
-// headroom below that observed death point; 175/GB left only ~13% and still
-// produced out-of-memory crashes at the default setting.
 pub fn recommended_max_splats(vram_mb: u64) -> u64 {
     (vram_mb * 150).clamp(500_000, 8_000_000)
 }
@@ -117,7 +112,6 @@ mod tests {
         std::fs::write(dev.join("mem_info_vram_total"), "17163091968\n").unwrap();
         std::fs::write(dev.join("mem_info_vram_used"), "2147483648\n").unwrap();
         assert_eq!(drm_free_vram_mb(tmp.path()), Some(14320));
-        // Missing the `used` file means no free-memory probe, not zero.
         let dev2 = tmp.path().join("card1/device");
         std::fs::create_dir_all(&dev2).unwrap();
         std::fs::write(dev2.join("mem_info_vram_total"), "1073741824\n").unwrap();

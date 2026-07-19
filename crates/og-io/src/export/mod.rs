@@ -1,18 +1,9 @@
-//! Splat export formats.
-//!
-//! Every writer here consumes [`SplatBuffers`], the CPU-side splat
-//! representation read back from a training session or a checkpoint.
-
 pub mod gltf;
 pub mod sog;
 mod sog_math;
 pub mod spz;
+pub mod video;
 
-/// Splat attributes in brush's training parameterization.
-///
-/// `scales` are log-domain, `alphas` are logits, and `colors` are the DC
-/// spherical-harmonic coefficients rather than RGB. Writers are responsible
-/// for decoding these into whatever their format expects.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SplatBuffers {
     pub means: Vec<[f32; 3]>,
@@ -24,7 +15,6 @@ pub struct SplatBuffers {
     pub sh_degree: u8,
 }
 
-/// Number of higher-order SH coefficients per colour channel, excluding DC.
 pub(crate) fn dim_for_degree(degree: u8) -> usize {
     match degree {
         0 => 0,

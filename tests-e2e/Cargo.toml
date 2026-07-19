@@ -20,6 +20,12 @@ path = "pipeline.rs"
 name = "viewer_train"
 path = "viewer_train.rs"
 
+# Camera animation rendered to a video file. Run with:
+#   cargo test -p tests-e2e --test video_render -- --ignored --nocapture
+[[test]]
+name = "video_render"
+path = "video_render.rs"
+
 [dependencies]
 og-core = { path = "../crates/og-core" }
 og-io = { path = "../crates/og-io" }
@@ -27,7 +33,9 @@ og-sfm = { path = "../crates/og-sfm" }
 og-train = { path = "../crates/og-train" }
 og-viewer = { path = "../crates/og-viewer" }
 # Checkpoint decoding needs a burn device; SOG assertions read the archive.
+brush-render = { workspace = true }
 burn-wgpu = { workspace = true }
+image = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

@@ -38,12 +38,6 @@ impl Format {
     }
 }
 
-/// The format combo's rows, in display order.
-///
-/// One table so the labels and the index -> [`Format`] mapping cannot drift:
-/// reordering a row moves both at once. The combo model is built from
-/// [`format_labels`] and the selection is read back through
-/// [`format_at`], both of which read this.
 const FORMAT_ROWS: &[(&str, Format)] = &[
     ("PLY", Format::Ply),
     ("SPZ", Format::Spz),
@@ -55,7 +49,6 @@ fn format_labels() -> Vec<&'static str> {
     FORMAT_ROWS.iter().map(|(label, _)| *label).collect()
 }
 
-/// The format at combo position `index`, defaulting to the first row.
 fn format_at(index: u32) -> Format {
     FORMAT_ROWS
         .get(index as usize)
@@ -410,8 +403,6 @@ async fn run_export(
 
     let live = view.as_ref().is_some_and(|v| !v.is_empty());
 
-    // PLY from an unedited checkpoint stays a file copy: decoding and
-    // re-encoding a PLY we already have on disk would only lose precision.
     if format == Format::Ply && edited.is_none() && !live {
         let newest = tokio::task::spawn_blocking(move || newest_checkpoint(&checkpoints_dir))
             .await
@@ -427,9 +418,6 @@ async fn run_export(
 
     if format == Format::Ply {
         create_parent(&path).await?;
-        // The PLY writers take a path rather than a handle, so they get the
-        // temp file's path; the rename below is what makes the export
-        // visible.
         let temp = temp_beside(&path).await?;
         match edited {
             Some(splats) => og_train::export_ply_splats(splats, temp.path()).await?,
@@ -480,13 +468,6 @@ async fn run_export(
     persist(temp, &path).await
 }
 
-/// A temporary file in the destination's directory.
-///
-/// Every export writes here first and is renamed into place by [`persist`],
-/// so a failed export leaves no partial file at the path the user chose —
-/// including the PLY paths, which write through a path rather than a handle.
-/// Same directory, so the rename is atomic rather than a cross-filesystem
-/// copy.
 async fn temp_beside(path: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
     use anyhow::Context as _;
     let dir = path
@@ -502,27 +483,9 @@ async fn temp_beside(path: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
     .context("temporary file task failed")?
 }
 
-/// The mode exports land with on Unix.
-///
-/// [`tempfile::NamedTempFile`] deliberately creates 0600 files and
-/// [`tempfile::NamedTempFile::persist`] keeps that mode, but an export is a
-/// user-facing artifact people copy to servers and hand to other tools, so it
-/// has to be readable like anything else the user creates.
-///
-/// The faithful value would be `0o666 & !umask`, but reading the umask means
-/// the `umask(0); umask(old)` round trip, which is a process-wide race — and
-/// this runs on a `spawn_blocking` worker in a threaded app, so another thread
-/// creating a file during that window would see mode 0. A crate that caches the
-/// umask safely would be a new dependency. 0644 is therefore fixed: it matches
-/// the default umask (022), and the tradeoff is that a user with an unusual
-/// umask (say 077) gets a more permissive export than their other files.
 #[cfg(unix)]
 const EXPORT_MODE: u32 = 0o644;
 
-/// Give a finished export the normal file mode instead of the temp file's 0600.
-///
-/// Applied to the temp file before the rename so the export is never briefly
-/// visible at its final path with the wrong mode.
 #[cfg(unix)]
 fn relax_temp_permissions(temp: &tempfile::NamedTempFile) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -532,12 +495,9 @@ fn relax_temp_permissions(temp: &tempfile::NamedTempFile) -> std::io::Result<()>
 
 #[cfg(not(unix))]
 fn relax_temp_permissions(_temp: &tempfile::NamedTempFile) -> std::io::Result<()> {
-    // Non-Unix platforms have no umask and `NamedTempFile` does not restrict
-    // the file, so there is nothing to undo.
     Ok(())
 }
 
-/// Rename a completed export into place, replacing any previous file.
 async fn persist(temp: tempfile::NamedTempFile, path: &Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let dest = path.to_path_buf();
@@ -607,9 +567,6 @@ fn newest_checkpoint(dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// The combo is positional, so the labels and the formats they select
-    /// must come from one table. Reordering `FORMAT_ROWS` keeps this passing;
-    /// reintroducing a hand-written index match would not.
     #[test]
     fn combo_indices_map_to_their_own_labels() {
         let labels = format_labels();
@@ -618,19 +575,15 @@ mod tests {
             assert_eq!(labels[i], *label);
             assert_eq!(format_at(i as u32), *format, "row {i} ({label})");
         }
-        // Every format is reachable, so none can be silently dropped.
         for format in [Format::Ply, Format::Spz, Format::Sog, Format::Gltf] {
             assert!(
                 FORMAT_ROWS.iter().any(|(_, f)| *f == format),
                 "{format:?} has no combo row"
             );
         }
-        // GTK's "no selection" sentinel must not pick a random format.
         assert_eq!(format_at(u32::MAX), Format::Ply);
     }
 
-    /// The atomicity guarantee: nothing appears at the destination until the
-    /// rename, and a dropped temp file cleans itself up.
     #[tokio::test]
     async fn temp_file_only_becomes_the_export_on_persist() {
         let tmp = tempfile::tempdir().unwrap();
@@ -641,7 +594,6 @@ mod tests {
         assert!(!dest.exists(), "destination must stay absent until persist");
         assert_eq!(temp.path().parent(), dest.parent(), "same directory");
 
-        // A failed export drops the temp file instead of persisting it.
         let stray = temp.path().to_path_buf();
         drop(temp);
         assert!(!stray.exists(), "dropped temp file must be removed");
@@ -652,18 +604,12 @@ mod tests {
         persist(temp, &dest).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
 
-        // Persisting again replaces the previous export.
         let temp = temp_beside(&dest).await.unwrap();
         std::fs::write(temp.path(), b"newer").unwrap();
         persist(temp, &dest).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"newer");
     }
 
-    /// Exports must land with the normal file mode, not the temp file's 0600.
-    ///
-    /// Every format persists through [`persist`], so this covers PLY, SPZ, SOG
-    /// and glTF at once — the format-specific code above only ever writes into
-    /// the handle this hands over.
     #[cfg(unix)]
     #[tokio::test]
     async fn persisted_exports_are_world_readable() {
@@ -675,13 +621,11 @@ mod tests {
         let dest = tmp.path().join("scene.spz");
 
         let temp = temp_beside(&dest).await.unwrap();
-        // The behaviour being corrected: tempfile hands back an owner-only file.
         assert_eq!(mode_of(temp.path()), 0o600, "tempfile still creates 0600");
         std::fs::write(temp.path(), b"payload").unwrap();
         persist(temp, &dest).await.unwrap();
         assert_eq!(mode_of(&dest), EXPORT_MODE, "export must not stay 0600");
 
-        // Re-exporting over a 0600 file repairs it rather than inheriting it.
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
         let temp = temp_beside(&dest).await.unwrap();
         std::fs::write(temp.path(), b"newer").unwrap();

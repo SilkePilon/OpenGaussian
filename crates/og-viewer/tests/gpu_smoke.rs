@@ -52,7 +52,9 @@ async fn overlay_renders_random_points() {
                 splats: None,
                 points: &points,
                 frusta: &[],
+                lines: &[],
                 show_overlay: true,
+                grade: Default::default(),
             },
             &default_camera(),
             256,
@@ -132,7 +134,9 @@ async fn splats_render_nonuniform_image() {
                 splats: Some(&splats),
                 points: &[],
                 frusta: &[],
+                lines: &[],
                 show_overlay: false,
+                grade: Default::default(),
             },
             &cam,
             128,
@@ -189,7 +193,9 @@ async fn composite_splats_and_overlay() {
                 splats: Some(&splats),
                 points: &points,
                 frusta: &frusta,
+                lines: &[],
                 show_overlay: true,
+                grade: Default::default(),
             },
             &default_camera(),
             160,
@@ -198,4 +204,50 @@ async fn composite_splats_and_overlay() {
         .await
         .expect("render_scene");
     assert!(frame_has_nonzero(&frame), "composite frame is all zeros");
+}
+
+#[tokio::test]
+#[ignore = "requires a GPU"]
+async fn overlay_lines_are_drawn_thicker_than_a_pixel() {
+    let mut viewer = Viewer::new().await.expect("viewer");
+    let color = [1.0, 0.0, 0.0];
+    let line = [
+        PointVertex {
+            pos: [-1.0, 0.0, 0.0],
+            color,
+        },
+        PointVertex {
+            pos: [1.0, 0.0, 0.0],
+            color,
+        },
+    ];
+    let frame = viewer
+        .render_scene(
+            SceneInput {
+                splats: None,
+                points: &[],
+                frusta: &[],
+                lines: &line,
+                show_overlay: true,
+                grade: Default::default(),
+            },
+            &default_camera(),
+            256,
+            256,
+        )
+        .await
+        .expect("render_scene");
+
+    let mut rows = std::collections::HashSet::new();
+    for (i, px) in frame.rgba.chunks_exact(4).enumerate() {
+        if px[0] > 200 && px[1] < 60 && px[2] < 60 {
+            rows.insert(i / frame.width as usize);
+        }
+    }
+    assert!(!rows.is_empty(), "the line was not drawn at all");
+    assert!(
+        rows.len() >= 2,
+        "a thick line should cover more than one row, covered {}",
+        rows.len()
+    );
 }

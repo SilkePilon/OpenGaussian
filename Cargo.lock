@@ -5967,6 +5967,7 @@ dependencies = [
  "gstreamer-app",
  "image",
  "rayon",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
@@ -6002,6 +6003,7 @@ dependencies = [
  "burn-wgpu",
  "glam",
  "og-io",
+ "rayon",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -6021,6 +6023,8 @@ dependencies = [
  "glam",
  "og-train",
  "pollster",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -9125,7 +9129,9 @@ dependencies = [
 name = "tests-e2e"
 version = "0.1.0"
 dependencies = [
+ "brush-render",
  "burn-wgpu",
+ "image",
  "og-core",
  "og-io",
  "og-sfm",
