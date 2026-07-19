@@ -42,16 +42,16 @@
 
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/silkepilon/OpenGaussian/main/packaging/screenshots/welcome.png</image>
-      <caption>Starting a project</caption>
-    </screenshot>
-    <screenshot>
-      <image>https://raw.githubusercontent.com/silkepilon/OpenGaussian/main/packaging/screenshots/training.png</image>
-      <caption>Training a splat with a live preview</caption>
-    </screenshot>
-    <screenshot>
       <image>https://raw.githubusercontent.com/silkepilon/OpenGaussian/main/packaging/screenshots/viewer.png</image>
-      <caption>The 3D view with the animation timeline</caption>
+      <caption>A trained splat in the 3D view, with a camera path and effect clips on the timeline</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/silkepilon/OpenGaussian/main/packaging/screenshots/effects.png</image>
+      <caption>A Point Cloud effect running over the animation</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/silkepilon/OpenGaussian/main/packaging/screenshots/splat.png</image>
+      <caption>Inspecting the reconstruction while it trains</caption>
     </screenshot>
   </screenshots>
 
