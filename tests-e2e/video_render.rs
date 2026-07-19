@@ -203,3 +203,87 @@ async fn a_camera_move_renders_to_a_video_file() {
     assert_eq!(counted.parse::<u32>().expect("frame count"), frames);
     eprintln!("[video] wrote {} frames to {}", frames, output.display());
 }
+
+/// The same orbit with effects on it: a dissolve that empties the scene and a
+/// fade to black, sampled per frame exactly as the render dialog does.
+#[tokio::test]
+#[ignore = "requires a GPU and ffmpeg"]
+async fn timeline_effects_reach_the_rendered_frames() {
+    use og_viewer::effects::{Direction, Ease, Effect, EffectClip, EffectTrack, Origin, Shape};
+
+    let mut viewer = Viewer::new().await.expect("viewer");
+    let splats = test_splats(viewer.burn_device());
+    let track = orbit_track();
+    let frames = track.frame_count();
+
+    let mut effects = EffectTrack::default();
+    effects.add(EffectClip {
+        id: 0,
+        lane: 0,
+        start_s: 0.0,
+        end_s: DURATION_S,
+        ease: Ease::Linear,
+        effect: Effect::Dissolve {
+            shape: Shape::Sphere,
+            origin: Origin::Center,
+            direction: Direction::In,
+            softness: 0.2,
+            noise: 0.2,
+        },
+    });
+    effects.add(EffectClip {
+        id: 0,
+        lane: 1,
+        start_s: 0.0,
+        end_s: DURATION_S,
+        ease: Ease::Linear,
+        effect: Effect::Fade {
+            color: [0.0, 0.0, 0.0],
+            direction: Direction::In,
+        },
+    });
+
+    let grade = Grade {
+        background: [0.5, 0.5, 0.5, 1.0],
+        ..Default::default()
+    };
+
+    let mut brightness = Vec::new();
+    for index in 0..frames {
+        let time = index as f32 / FPS as f32;
+        let rig = track.sample(time).expect("the track has keys");
+        let active = effects.active_at(time);
+        let frame = viewer
+            .render_scene(
+                SceneInput {
+                    effects: &active,
+                    splat_context: Default::default(),
+                    splats: Some(&splats),
+                    points: &[],
+                    frusta: &[],
+                    lines: &[],
+                    show_overlay: false,
+                    grade,
+                },
+                &rig.to_camera(WIDTH as f32 / HEIGHT as f32),
+                WIDTH,
+                HEIGHT,
+            )
+            .await
+            .expect("render_scene");
+        let sum: u64 = frame.rgba.chunks_exact(4).map(|px| u64::from(px[0])).sum();
+        brightness.push(sum / (WIDTH * HEIGHT) as u64);
+    }
+
+    let first = brightness.first().copied().expect("frames");
+    let last = brightness.last().copied().expect("frames");
+    assert!(
+        last < first / 4,
+        "a dissolve into a fade should end dark: {first} then {last}"
+    );
+    assert!(
+        brightness.windows(2).all(|w| w[1] <= w[0] + 4),
+        "brightness should fall steadily: {brightness:?}"
+    );
+    eprintln!("[video] effects brightness {first} -> {last}");
+}

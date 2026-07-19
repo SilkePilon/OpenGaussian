@@ -28,6 +28,7 @@ glam = { version = "0.30", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 gstreamer = "0.25"
 gstreamer-app = "0.25"
+gstreamer-video = "0.25"
 gst-plugin-gtk4 = "0.15"
 tokio-util = "0.7"
 tracing = "0.1"

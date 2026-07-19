@@ -113,6 +113,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
+    // The image effects work on the finished picture, so the background is
+    // composited first: a fade has to take the backdrop with it.
+    let inv = 1.0 - alpha;
+    let out_alpha = alpha + uniforms.background.a * inv;
+    rgb = rgb * alpha + uniforms.background.rgb * inv;
+
     // 3. light leak
     if (uniforms.leak.w > 0.0) {
         let a = uniforms.leak_params.x * TAU;
@@ -139,9 +145,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     rgb = mix(rgb, uniforms.flash.rgb, uniforms.flash.w);
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    let inv = 1.0 - alpha;
-    return vec4<f32>(
-        rgb * alpha + uniforms.background.rgb * inv,
-        alpha + uniforms.background.a * inv,
-    );
+    return vec4<f32>(rgb, out_alpha);
 }
