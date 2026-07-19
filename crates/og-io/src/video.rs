@@ -192,77 +192,192 @@ fn run_pipeline(
         .set_state(gst::State::Playing)
         .map_err(|e| ImportError::Gst(format!("failed to start pipeline: {e}")))?;
 
-    pump_frames(&sink, &bus, dest_dir, opts, progress)
+    let mut state = ExtractState::new(opts);
+    if opts.sections.is_empty() {
+        pump_frames(&sink, &bus, dest_dir, &mut state, None, progress)?;
+    } else {
+        if pipeline.state(gst::ClockTime::from_seconds(10)).0.is_err() {
+            return pump_linear(&sink, &bus, dest_dir, opts, progress);
+        }
+        for section in opts.sections.as_slice() {
+            if !seek_to(pipeline, section.start_s) {
+                return pump_linear(&sink, &bus, dest_dir, opts, progress);
+            }
+            state.start_window();
+            pump_frames(&sink, &bus, dest_dir, &mut state, Some(*section), progress)?;
+        }
+    }
+    state.flush(dest_dir)?;
+
+    if state.decoded == 0 {
+        return Err(ImportError::Decode("video produced no frames".into()));
+    }
+    Ok(ImportReport {
+        imported: state.written,
+        skipped: Vec::new(),
+    })
+}
+
+fn seek_to(pipeline: &gst::Element, seconds: f64) -> bool {
+    let position = gst::ClockTime::from_nseconds((seconds.max(0.0) * 1e9) as u64);
+    pipeline
+        .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, position)
+        .is_ok()
+}
+
+struct ExtractState {
+    every_nth: u32,
+    score_sharpness: bool,
+    window_pos: u32,
+    decoded: u32,
+    written: u32,
+    best: Option<(f64, RgbImage)>,
+}
+
+impl ExtractState {
+    fn new(opts: &ExtractOptions) -> Self {
+        Self {
+            every_nth: opts.every_nth.max(1),
+            score_sharpness: opts.sharpness_window > 0,
+            window_pos: 0,
+            decoded: 0,
+            written: 0,
+            best: None,
+        }
+    }
+
+    fn start_window(&mut self) {
+        self.window_pos = 0;
+        self.best = None;
+    }
+
+    fn accept(&mut self, frame: RgbImage, dest_dir: &Path) -> Result<(), ImportError> {
+        self.decoded += 1;
+        let position = self.window_pos;
+        self.window_pos = (self.window_pos + 1) % self.every_nth;
+
+        if !self.score_sharpness {
+            if position == 0 {
+                self.written += 1;
+                write_jpeg(&frame, dest_dir, self.written)?;
+            }
+            return Ok(());
+        }
+
+        let score = variance_of_laplacian(
+            image::imageops::grayscale(&frame).as_raw(),
+            frame.width(),
+            frame.height(),
+        );
+        if self.best.as_ref().is_none_or(|(s, _)| score > *s) {
+            self.best = Some((score, frame));
+        }
+        if position == self.every_nth - 1 {
+            self.flush(dest_dir)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, dest_dir: &Path) -> Result<(), ImportError> {
+        if let Some((_, img)) = self.best.take() {
+            self.written += 1;
+            write_jpeg(&img, dest_dir, self.written)?;
+        }
+        Ok(())
+    }
 }
 
 fn pump_frames(
     sink: &AppSink,
     bus: &gst::Bus,
     dest_dir: &Path,
+    state: &mut ExtractState,
+    section: Option<Section>,
+    progress: &mut impl FnMut(u32),
+) -> Result<(), ImportError> {
+    loop {
+        if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+            let seconds = sample_seconds(&sample);
+            if let (Some(section), Some(t)) = (section, seconds) {
+                if t > section.end_s {
+                    state.flush(dest_dir)?;
+                    return Ok(());
+                }
+                if t < section.start_s {
+                    continue;
+                }
+            }
+            let frame = sample_to_rgb(&sample)?;
+            state.accept(frame, dest_dir)?;
+            progress(state.decoded);
+        } else if sink.is_eos() {
+            state.flush(dest_dir)?;
+            return Ok(());
+        } else if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+            return Err(ImportError::Decode(bus_error_text(&msg)));
+        }
+    }
+}
+
+fn pump_linear(
+    sink: &AppSink,
+    bus: &gst::Bus,
+    dest_dir: &Path,
     opts: &ExtractOptions,
     progress: &mut impl FnMut(u32),
 ) -> Result<ImportReport, ImportError> {
-    let every_nth = opts.every_nth.max(1);
-    let score_sharpness = opts.sharpness_window > 0;
-
-    let mut decoded: u32 = 0;
-    let mut written: u32 = 0;
-    let mut best: Option<(f64, RgbImage)> = None;
-
+    let mut state = ExtractState::new(opts);
+    let mut inside = false;
     loop {
         if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
-            let frame = sample_to_rgb(&sample)?;
-            let window_pos = decoded % every_nth;
-            decoded += 1;
-            progress(decoded);
-
-            if score_sharpness {
-                let score = variance_of_laplacian(
-                    image::imageops::grayscale(&frame).as_raw(),
-                    frame.width(),
-                    frame.height(),
-                );
-                if best.as_ref().is_none_or(|(s, _)| score > *s) {
-                    best = Some((score, frame));
-                }
-                if window_pos == every_nth - 1
-                    && let Some((_, img)) = best.take()
-                {
-                    written += 1;
-                    write_jpeg(&img, dest_dir, written)?;
-                }
-            } else if window_pos == 0 {
-                written += 1;
-                write_jpeg(&frame, dest_dir, written)?;
+            let Some(t) = sample_seconds(&sample) else {
+                continue;
+            };
+            let wanted = opts.sections.index_at(t).is_some();
+            if wanted && !inside {
+                state.start_window();
+            }
+            if !wanted && inside {
+                state.flush(dest_dir)?;
+            }
+            inside = wanted;
+            if wanted {
+                let frame = sample_to_rgb(&sample)?;
+                state.accept(frame, dest_dir)?;
+                progress(state.decoded);
             }
         } else if sink.is_eos() {
             break;
         } else if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
-            let text = match msg.view() {
-                gst::MessageView::Error(e) => format!(
-                    "{} ({})",
-                    e.error(),
-                    e.debug().map(|d| d.to_string()).unwrap_or_default()
-                ),
-                _ => "unknown pipeline error".into(),
-            };
-            return Err(ImportError::Decode(text));
+            return Err(ImportError::Decode(bus_error_text(&msg)));
         }
     }
-
-    if let Some((_, img)) = best.take() {
-        written += 1;
-        write_jpeg(&img, dest_dir, written)?;
+    state.flush(dest_dir)?;
+    if state.decoded == 0 {
+        return Err(ImportError::Decode(
+            "the selected sections produced no frames".into(),
+        ));
     }
-
-    if decoded == 0 {
-        return Err(ImportError::Decode("video produced no frames".into()));
-    }
-
     Ok(ImportReport {
-        imported: written,
+        imported: state.written,
         skipped: Vec::new(),
     })
+}
+
+fn sample_seconds(sample: &gst::Sample) -> Option<f64> {
+    let pts = sample.buffer()?.pts()?;
+    Some(pts.nseconds() as f64 / 1e9)
+}
+
+fn bus_error_text(msg: &gst::Message) -> String {
+    match msg.view() {
+        gst::MessageView::Error(e) => format!(
+            "{} ({})",
+            e.error(),
+            e.debug().map(|d| d.to_string()).unwrap_or_default()
+        ),
+        _ => "unknown pipeline error".into(),
+    }
 }
 
 fn sample_to_rgb(sample: &gst::Sample) -> Result<RgbImage, ImportError> {
