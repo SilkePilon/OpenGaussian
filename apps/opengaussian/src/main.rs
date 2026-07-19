@@ -15,6 +15,7 @@ mod viewer_window;
 mod viewport;
 mod welcome;
 mod window;
+mod ytdlp_installer;
 
 use gtk::glib;
 use gtk4 as gtk;
