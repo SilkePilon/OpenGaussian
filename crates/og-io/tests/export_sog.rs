@@ -210,8 +210,10 @@ fn emits_sh_palette_for_higher_degrees() {
         assert_eq!(shn["files"][1], "shN_labels.webp");
         assert_eq!(shn["codebook"].as_array().expect("cb").len(), 256);
 
+        // The palette is the largest power of two at or below the splat
+        // count, capped at 65536; 64 splats give exactly 64 centroids.
         let clusters = shn["count"].as_u64().expect("count") as u32;
-        assert!((1..=65_536).contains(&clusters));
+        assert_eq!(clusters, 64, "palette size for degree {degree}");
 
         let centroids = decode_webp(&read_entry(&archive, "shN_centroids.webp"));
         assert_eq!(
@@ -228,23 +230,29 @@ fn emits_sh_palette_for_higher_degrees() {
     }
 }
 
-/// End-to-end check that the labels the writer emits are the nearest
-/// centroids to the splats they belong to.
+/// End-to-end check that the labels the writer emits are (nearly always) the
+/// nearest centroids to the splats they belong to.
 ///
-/// This deliberately asserts *exact* agreement, because at every splat count
-/// a test can afford the assignment is exact by construction: the writer uses
-/// `clusters = SH_MAX_CLUSTERS.min(count)`, so each centroid is seeded from —
-/// and stays bit-identical to — one splat, and a point always shares a coarse
-/// group with its own centroid. The inverted-file index only starts
-/// approximating above 65536 splats, where a brute-force reference is out of
-/// reach; that regime is covered by `ivf_nearest_matches_brute_force` in
-/// `src/export/sog.rs`, which drives `CoarseIndex` directly.
+/// This asserts a high-agreement *threshold*, not exact equality. The writer
+/// sizes its palette as the largest power of two at or below the splat count,
+/// so 700 splats get 512 centroids: real k-means, where a centroid is an
+/// average of several splats rather than a copy of one, and the inverted-file
+/// index genuinely approximates — a point need not share a coarse group with
+/// its true nearest centroid. Demanding exact agreement here would be
+/// demanding that an approximate index never approximate.
 ///
-/// 512 splats keeps the coarse index fully split (512 clusters over 256
-/// groups) so this still walks the multi-member-group code path.
+/// (A power-of-two fixture such as 512 splats would still agree exactly, since
+/// the palette would then hold one centroid per splat. That is precisely the
+/// degenerate regime this test must avoid: it would pass without exercising
+/// any clustering.)
+///
+/// The threshold matches `ivf_nearest_matches_brute_force` in
+/// `src/export/sog.rs`, which bounds the index's error directly. 512 clusters
+/// over SH_COARSE_GROUPS (256) groups also keeps the coarse index fully split,
+/// so this walks the multi-member-group path.
 #[test]
 fn emitted_labels_are_nearest_centroids() {
-    let splats = sample_splats_n(3, 512);
+    let splats = sample_splats_n(3, 700);
     let archive = write_to_vec(&splats);
     let m = meta(&archive);
     let coeffs = 15usize;
@@ -317,11 +325,9 @@ fn emitted_labels_are_nearest_centroids() {
             agreements += 1;
         }
     }
-    assert_eq!(
-        agreements,
-        total,
-        "writer emitted a non-nearest label for {} of {total} splats",
-        total - agreements
+    assert!(
+        agreements * 100 >= total * 90,
+        "writer emitted the nearest label for only {agreements} of {total} splats"
     );
 }
 
@@ -341,8 +347,10 @@ fn sh_palette_approximates_input() {
     let centroids = decode_webp(&read_entry(&archive, "shN_centroids.webp"));
     let labels = decode_webp(&read_entry(&archive, "shN_labels.webp"));
 
-    // Every splat's reconstruction should be near *some* input vector; with
-    // 64 splats and up to 64 clusters it should in fact be near its own.
+    // Every splat's reconstruction should be near *some* input vector. 64 is
+    // a power of two, so the palette policy gives 64 splats 64 centroids and
+    // each reconstruction is in fact near its own splat; the assertion is
+    // written against the weaker property so it survives a fixture resize.
     let lw = labels.width() as usize;
     let mut worst = 0.0f32;
     for i in 0..splats.means.len() {

@@ -133,6 +133,33 @@ const SH_COARSE_GROUPS: usize = 256;
 /// Coarse groups each point searches. Higher is more accurate and slower.
 const SH_COARSE_PROBES: usize = 4;
 
+/// SH palette size for a scene of `count` splats.
+///
+/// This mirrors splat-transform's `write-sog.ts`, which sizes the palette as
+///
+/// ```text
+/// Math.min(64, 2 ** Math.floor(Math.log2(numRows / 1024))) * 1024
+/// ```
+///
+/// — the largest power of two not exceeding the splat count, capped at
+/// [`SH_MAX_CLUSTERS`]. Note that it does *not* floor at 1024: below that the
+/// exponent goes negative and the palette keeps halving, so a 500-splat scene
+/// gets 256 centroids and a 3-splat scene gets 2.
+///
+/// The obvious-looking `SH_MAX_CLUSTERS.min(count)` is what this replaced, and
+/// it is a trap: under 65536 splats it hands out one cluster per splat, the
+/// k-means becomes a no-op, every centroid is a verbatim copy of its own splat
+/// and `shN_centroids.webp` grows to roughly the raw SH payload — which is the
+/// entire thing the format exists to avoid.
+fn sh_palette_size(count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    // Highest power of two <= count. Exact, unlike a float log2.
+    let pow2 = 1usize << (usize::BITS - 1 - count.leading_zeros());
+    pow2.min(SH_MAX_CLUSTERS)
+}
+
 fn sq_distance(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
 }
@@ -432,7 +459,7 @@ pub fn write_sog(w: impl Write + Seek, splats: &SplatBuffers) -> Result<(), SogE
                 .copy_from_slice(&splats.sh[src * stride..(src + 1) * stride]);
         }
 
-        let clusters = SH_MAX_CLUSTERS.min(count);
+        let clusters = sh_palette_size(count);
         let (labels, centroids) = sh_kmeans(&ordered, stride, clusters);
         let cluster_count = centroids.len() / stride;
 
@@ -572,14 +599,12 @@ mod tests {
 
     /// Bounds the cost of the inverted-file approximation.
     ///
-    /// This has to be a unit test rather than an end-to-end one through
-    /// `write_sog`. The writer uses `clusters = SH_MAX_CLUSTERS.min(count)`,
-    /// so for any scene under 65536 splats there is one centroid per splat,
-    /// every centroid is bit-identical to the point that seeded it, and the
-    /// point and its own centroid therefore always land in the same coarse
-    /// group — assignment is exact no matter how few groups are probed. An
-    /// export-level test only starts exercising the approximation above 65536
-    /// splats, where the brute-force reference costs 10^11 operations.
+    /// This is a unit test rather than an end-to-end one through `write_sog`
+    /// because it needs a brute-force reference, and it wants a fixture whose
+    /// geometry it controls: clusters drawn from known anchors, so "nearest
+    /// centroid" is a meaningful question at 45 dimensions. An export-level
+    /// test gets whatever `sh_palette_size` hands it and cannot dial the
+    /// centroids-per-group ratio independently of the splat count.
     ///
     /// So drive `CoarseIndex` directly, with more points than groups can hold
     /// individually: 1024 centroids over SH_COARSE_GROUPS (256) groups is ~4
@@ -642,6 +667,40 @@ mod tests {
             "1 probe agreed on {single}/{queries} and {SH_COARSE_PROBES} probes on \
              {shipped}/{queries}; this fixture no longer exercises the index"
         );
+    }
+
+    /// Pins the palette policy to splat-transform's, evaluated by hand.
+    #[test]
+    fn sh_palette_size_matches_reference_formula() {
+        // The measured real export: 43763 / 1024 = 42.7, floor(log2) = 5,
+        // min(64, 32) * 1024 = 32768.
+        assert_eq!(sh_palette_size(43_763), 32_768);
+        // Exactly the cap, and above it.
+        assert_eq!(sh_palette_size(65_536), SH_MAX_CLUSTERS);
+        assert_eq!(sh_palette_size(1_000_000), SH_MAX_CLUSTERS);
+        // Around the 1024 "floor" that isn't one: the exponent goes negative.
+        assert_eq!(sh_palette_size(2_000), 1_024);
+        assert_eq!(sh_palette_size(1_024), 1_024);
+        assert_eq!(sh_palette_size(1_023), 512);
+        assert_eq!(sh_palette_size(500), 256);
+        // Small scenes: never more centroids than splats.
+        assert_eq!(sh_palette_size(3), 2);
+        assert_eq!(sh_palette_size(2), 2);
+        assert_eq!(sh_palette_size(1), 1);
+        assert_eq!(sh_palette_size(0), 0);
+
+        // The defining property, over a wide sweep: a power of two, no
+        // larger than the count, and doubling it would exceed the count
+        // (unless the cap bit).
+        for count in (1..5_000).chain([70_000, 131_072, 200_000]) {
+            let k = sh_palette_size(count);
+            assert!(k.is_power_of_two(), "{count} -> {k} is not a power of two");
+            assert!(k <= count, "{count} -> {k} exceeds the splat count");
+            assert!(
+                k == SH_MAX_CLUSTERS || k * 2 > count,
+                "{count} -> {k} is not the largest power of two that fits"
+            );
+        }
     }
 
     /// `nearest` writes into a fixed SH_COARSE_PROBES-long array, so an
