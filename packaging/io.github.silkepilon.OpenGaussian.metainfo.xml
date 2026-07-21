@@ -72,9 +72,9 @@
   </branding>
 
   <releases>
-    <release version="0.1.2" date="2026-07-21">
+    <release version="0.1.3" date="2026-07-21">
       <description>
-        <p>A new app icon drawn to the GNOME icon guidelines, with a symbolic variant.</p>
+        <p>A new app icon drawn to the GNOME icon guidelines, with a symbolic variant, and a fix for camera pose estimation failing on project folders opened through the file chooser.</p>
       </description>
     </release>
     <release version="0.1.0" date="2026-07-20">
