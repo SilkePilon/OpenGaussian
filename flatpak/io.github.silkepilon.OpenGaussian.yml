@@ -394,8 +394,8 @@ modules:
       - install -Dm644 LICENSE /app/share/licenses/$FLATPAK_ID/LICENSE
     sources:
       - type: archive
-        url: https://github.com/SilkePilon/OpenGaussian/archive/refs/tags/v0.1.1.tar.gz
-        sha256: 4cecbc0c3e69543ddf932bf29aa97b887fd0da6370a2b83741b491b4166734a9
+        url: https://github.com/SilkePilon/OpenGaussian/archive/refs/tags/v0.1.2.tar.gz
+        sha256: df25e30c4997a789d0b92a42b0244b737c08a9cbb1c10eb23361aa907108e554
       # Every crate in Cargo.lock, plus the cargo config that redirects the
       # git and crates.io sources at the vendored copies.
       - cargo-sources.json
