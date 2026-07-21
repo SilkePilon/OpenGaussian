@@ -1,15 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- OpenGaussian app icon.
-
-     Drawn to the GNOME HIG app-icon rules: a 128x128 canvas designed to read
-     at 64px, GNOME palette colours only, flat fills with gradients reserved
-     for the curved tops, a four-pixel darker profile ("chin") along the bottom
-     for depth, and no drop shadow — GTK draws that itself.
-
-     The metaphor is the primitive the app reconstructs: three anisotropic
-     gaussians, each with its own orientation, overlapping into one solid form,
-     with a specular lobe where the scene catches the light. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Drawn to the GNOME HIG app-icon rules: a 128x128 canvas designed to read
+       at 64px, GNOME palette colours only, flat fills with gradients reserved
+       for the curved tops, a four-pixel darker profile ("chin") along the
+       bottom for depth, and no drop shadow — GTK draws that itself.
+
+       The metaphor is the primitive the app reconstructs: three anisotropic
+       gaussians, each with its own orientation, overlapping into one solid
+       form, with a specular lobe where the scene catches the light. -->
   <defs>
     <linearGradient id="blue" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#62a0ea"/>

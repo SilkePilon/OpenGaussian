@@ -72,7 +72,7 @@
   </branding>
 
   <releases>
-    <release version="0.1.1" date="2026-07-21">
+    <release version="0.1.2" date="2026-07-21">
       <description>
         <p>A new app icon drawn to the GNOME icon guidelines, with a symbolic variant.</p>
       </description>
