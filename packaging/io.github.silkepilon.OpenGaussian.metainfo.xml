@@ -72,6 +72,11 @@
   </branding>
 
   <releases>
+    <release version="0.1.1" date="2026-07-21">
+      <description>
+        <p>A new app icon drawn to the GNOME icon guidelines, with a symbolic variant.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-07-20">
       <description>
         <p>First release: the full local pipeline — import, camera poses, GPU training and export — plus camera animation, timeline effects, colour grading and video export.</p>

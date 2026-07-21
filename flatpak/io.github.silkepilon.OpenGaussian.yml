@@ -58,18 +58,29 @@ modules:
     builddir: true
     config-opts:
       - -DBUILD_SHARED_LIBS=ON
+      # GKlib and METIS still ask for CMake 2.8, which CMake 4 refuses.
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
     sources:
       - type: archive
         url: https://github.com/KarypisLab/GKlib/archive/8bd6bad750b2b0d90800c632cf18e8ee93ad72d7.tar.gz
         sha256: e1d59de12336731e6dde8465f05de7b907fae5d72c921cffcde217a89eaab654
 
   - name: metis
-    buildsystem: cmake-ninja
-    builddir: true
-    config-opts:
-      - -DBUILD_SHARED_LIBS=ON
-      - -DGKLIB_PATH=/app
-      - -DSHARED=1
+    buildsystem: simple
+    build-options:
+      env:
+        # The Makefile calls cmake with a fixed argument list, so the policy
+        # floor for METIS's own CMake 2.8 request has to come from the
+        # environment.
+        CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    # METIS 5.2.1 generates build/xinclude/metis.h from its own Makefile
+    # wrapper; configuring the CMake project directly fails without it.
+    build-commands:
+      - make config shared=1 prefix=/app gklib_path=/app cflags="-D_POSIX_C_SOURCE=200809L"
+      - make -j$FLATPAK_BUILDER_N_JOBS install
+    cleanup:
+      - /bin
+      - /include
     sources:
       - type: archive
         url: https://github.com/KarypisLab/METIS/archive/refs/tags/v5.2.1.tar.gz
@@ -99,6 +110,8 @@ modules:
     config-opts:
       - -DBUILD_SHARED_LIBS=ON
       - -DBUILD_TESTING=OFF
+      # gflags 2.2.2 still asks for CMake 2.8.
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
     cleanup:
       - /include
       - /lib/cmake
@@ -187,12 +200,102 @@ modules:
     builddir: true
     config-opts:
       - -DBUILD_TESTING=OFF
+      # robin-map 1.3.0 still asks for CMake 2.8.
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
     cleanup:
       - '*'
     sources:
       - type: archive
         url: https://github.com/Tessil/robin-map/archive/refs/tags/v1.3.0.tar.gz
         sha256: a8424ad3b0affd4c57ed26f0f3d8a29604f0e1f2ef2089f497f614b1c94c7236
+
+  # OpenImageIO 3.1 requires OpenColorIO, which in turn needs three small
+  # libraries the SDK does not ship. The build has no network, so each one is
+  # a module of its own instead of an OCIO-internal download.
+  - name: yaml-cpp
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DBUILD_SHARED_LIBS=ON
+      - -DYAML_CPP_BUILD_TESTS=OFF
+      - -DYAML_CPP_BUILD_TOOLS=OFF
+      # yaml-cpp 0.8.0 still asks for CMake 3.4.
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+      # …and it uses uint16_t without including <cstdint>, which GCC 15 no
+      # longer pulls in transitively.
+      - -DCMAKE_CXX_FLAGS=-include cstdint
+    cleanup:
+      - /include
+      - /lib/cmake
+      - /lib/pkgconfig
+    sources:
+      - type: archive
+        url: https://github.com/jbeder/yaml-cpp/archive/refs/tags/0.8.0.tar.gz
+        sha256: fbe74bbdcee21d656715688706da3c8becfd946d92cd44705cc6098bb23b3a16
+
+  - name: pystring
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DBUILD_SHARED_LIBS=ON
+      # pystring 1.1.4 still asks for CMake 3.2.
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    # Upstream installs the library but not the header, and OpenColorIO's find
+    # module needs both.
+    post-install:
+      - install -Dm644 /run/build/pystring/pystring.h /app/include/pystring/pystring.h
+    cleanup:
+      - /include
+      - /lib/cmake
+      - /lib/pkgconfig
+    sources:
+      - type: archive
+        url: https://github.com/imageworks/pystring/archive/refs/tags/v1.1.4.tar.gz
+        sha256: 49da0fe2a049340d3c45cce530df63a2278af936003642330287b68cefd788fb
+
+  - name: minizip-ng
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DBUILD_SHARED_LIBS=ON
+      - -DMZ_COMPAT=OFF
+      - -DMZ_BZIP2=OFF
+      - -DMZ_LZMA=OFF
+      - -DMZ_ZSTD=OFF
+      - -DMZ_OPENSSL=OFF
+      - -DMZ_LIBBSD=OFF
+      - -DMZ_SIGNING=OFF
+      - -DMZ_BUILD_TESTS=OFF
+    cleanup:
+      - /include
+      - /lib/cmake
+      - /lib/pkgconfig
+    sources:
+      - type: archive
+        url: https://github.com/zlib-ng/minizip-ng/archive/refs/tags/4.0.10.tar.gz
+        sha256: c362e35ee973fa7be58cc5e38a4a6c23cc8f7e652555daf4f115a9eb2d3a6be7
+
+  - name: opencolorio
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DBUILD_SHARED_LIBS=ON
+      - -DOCIO_BUILD_APPS=OFF
+      - -DOCIO_BUILD_TESTS=OFF
+      - -DOCIO_BUILD_GPU_TESTS=OFF
+      - -DOCIO_BUILD_PYTHON=OFF
+      - -DOCIO_BUILD_DOCS=OFF
+      # Nothing may be fetched at build time; every dependency is a module.
+      - -DOCIO_INSTALL_EXT_PACKAGES=NONE
+    cleanup:
+      - /include
+      - /lib/cmake
+      - /lib/pkgconfig
+      - /share/doc
+    sources:
+      - type: archive
+        url: https://github.com/AcademySoftwareFoundation/OpenColorIO/archive/refs/tags/v2.4.2.tar.gz
+        sha256: 2d8f2c47c40476d6e8cea9d878f6601d04f6d5642b47018eaafa9e9f833f3690
 
   - name: openimageio
     buildsystem: cmake-ninja
@@ -232,12 +335,14 @@ modules:
 
   - name: yt-dlp
     buildsystem: simple
+    # The sdist needs hatchling, which the build has no way of fetching; the
+    # published wheel is pure Python, so it is installed as-is.
     build-commands:
-      - pip3 install --no-index --no-build-isolation --prefix=/app .
+      - pip3 install --no-index --no-deps --prefix=/app yt_dlp-2026.7.4-py3-none-any.whl
     sources:
-      - type: archive
-        url: https://files.pythonhosted.org/packages/47/c5/9972af4b472b0d55badf841ebafd2f98944cb0ae0f46e11d01f363ea5b91/yt_dlp-2026.7.4.tar.gz
-        sha256: b094813404f87a9dd2186f00815231df32e5fd8a5403be0f807b3bb2d21a4432
+      - type: file
+        url: https://files.pythonhosted.org/packages/f9/8a/cd4c9b02c10c563adfe78118310129641900e1cd6de888cfae2452072696/yt_dlp-2026.7.4-py3-none-any.whl
+        sha256: f11f2b11d5a8ac4059f9bdf29fa4407dc7c6bb00c5097e95ca22a7a9db518266
 
   - name: colmap
     buildsystem: cmake-ninja
@@ -285,6 +390,7 @@ modules:
       - install -Dm644 packaging/$FLATPAK_ID.desktop /app/share/applications/$FLATPAK_ID.desktop
       - install -Dm644 packaging/$FLATPAK_ID.metainfo.xml /app/share/metainfo/$FLATPAK_ID.metainfo.xml
       - install -Dm644 packaging/icons/$FLATPAK_ID.svg /app/share/icons/hicolor/scalable/apps/$FLATPAK_ID.svg
+      - install -Dm644 packaging/icons/$FLATPAK_ID-symbolic.svg /app/share/icons/hicolor/symbolic/apps/$FLATPAK_ID-symbolic.svg
       - install -Dm644 LICENSE /app/share/licenses/$FLATPAK_ID/LICENSE
     sources:
       - type: archive
