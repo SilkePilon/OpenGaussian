@@ -1009,6 +1009,11 @@ async fn run_pipeline(
             _ => Ok(()),
         }
     }
+    // The database lives in the cache directory, not the project folder, so
+    // its parent may not exist yet.
+    if let Some(parent) = database.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
     ignore_missing(tokio::fs::remove_file(&database).await)?;
     ignore_missing(tokio::fs::remove_dir_all(&sparse_out).await)?;
     og_sfm::runner::run_sfm(

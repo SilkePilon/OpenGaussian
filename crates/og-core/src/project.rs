@@ -3,6 +3,29 @@ use std::path::{Path, PathBuf};
 
 pub const PROJECT_VERSION: u32 = 1;
 
+/// The cache directory, as the XDG basedir spec defines it. Inside the
+/// flatpak this is the app's own `~/.var/app/…/cache`.
+fn cache_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".cache"),
+        None => std::env::temp_dir(),
+    }
+}
+
+/// A stable, filesystem-safe name for a project folder: FNV-1a over its path,
+/// which is enough to keep two projects from sharing one database.
+fn project_key(project_dir: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in project_dir.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
     #[error("not an OpenGaussian project: {0}")]
@@ -103,20 +126,43 @@ impl Project {
     pub fn source_dir(&self) -> PathBuf {
         self.dir.join("source")
     }
+    /// Where COLMAP's working database goes.
+    ///
+    /// Not in the project folder. COLMAP opens the database with `PRAGMA
+    /// journal_mode=WAL`, and WAL needs a shared-memory mapping; a folder
+    /// picked through the file chooser is a document-portal FUSE mount, which
+    /// cannot provide one, and sqlite fails the open with a bare "disk I/O
+    /// error". The database is a rebuildable intermediate, so it lives in the
+    /// cache directory instead, keyed by the project it belongs to.
     pub fn database_path(&self) -> PathBuf {
-        self.dir.join("colmap.db")
+        Self::database_path_in(&cache_root(), &self.dir)
+    }
+
+    pub fn database_path_in(cache_root: &Path, project_dir: &Path) -> PathBuf {
+        cache_root
+            .join("opengaussian")
+            .join("sfm")
+            .join(project_key(project_dir))
+            .join("colmap.db")
     }
     pub fn camera_file(&self) -> PathBuf {
         self.dir.join("camera.json")
     }
 
     pub fn delete_artifacts(dir: &Path) -> std::io::Result<()> {
+        Self::delete_artifacts_in(&cache_root(), dir)
+    }
+
+    pub fn delete_artifacts_in(cache_root: &Path, dir: &Path) -> std::io::Result<()> {
         fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
             match result {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             }
         }
+        ignore_missing(std::fs::remove_dir_all(
+            Self::database_path_in(cache_root, dir).parent().unwrap(),
+        ))?;
         for file in [
             "project.json",
             "project.json.tmp",
@@ -150,19 +196,60 @@ mod tests {
     }
 
     #[test]
+    fn the_database_lives_outside_the_project_directory() {
+        // COLMAP opens its database with `PRAGMA journal_mode=WAL`, and WAL
+        // needs a shared-memory mapping the document portal's FUSE mount
+        // cannot provide. A project folder picked through the file chooser is
+        // exactly such a mount, so the database has to live somewhere else.
+        let cache = Path::new("/cache");
+        let project = Path::new("/run/user/1000/doc/abcd/Testing");
+
+        let db = Project::database_path_in(cache, project);
+
+        assert!(db.starts_with(cache));
+        assert!(!db.starts_with(project));
+        assert_eq!(db.file_name().unwrap(), "colmap.db");
+    }
+
+    #[test]
+    fn each_project_gets_its_own_database() {
+        let cache = Path::new("/cache");
+        let a = Project::database_path_in(cache, Path::new("/photos/one"));
+        let b = Project::database_path_in(cache, Path::new("/photos/two"));
+
+        assert_ne!(a, b);
+        assert_eq!(a, Project::database_path_in(cache, Path::new("/photos/one")));
+    }
+
+    #[test]
+    fn delete_artifacts_removes_the_scratch_database() {
+        let cache = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Project::database_path_in(cache.path(), tmp.path());
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, b"db").unwrap();
+
+        Project::delete_artifacts_in(cache.path(), tmp.path()).unwrap();
+
+        assert!(!db.exists());
+    }
+
+    #[test]
     fn delete_artifacts_spares_unrelated_files() {
+        let cache = tempfile::tempdir().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let p = Project::create(tmp.path(), "x").unwrap();
-        std::fs::write(p.database_path(), b"db").unwrap();
+        // A database left in the project folder by an older version.
+        std::fs::write(tmp.path().join("colmap.db"), b"db").unwrap();
         std::fs::write(tmp.path().join("notes.txt"), b"mine").unwrap();
 
-        Project::delete_artifacts(tmp.path()).unwrap();
+        Project::delete_artifacts_in(cache.path(), tmp.path()).unwrap();
 
         assert!(!p.dir.join("project.json").exists());
         assert!(!p.images_dir().exists());
         assert!(!p.sparse_dir().exists());
         assert!(!p.checkpoints_dir().exists());
-        assert!(!p.database_path().exists());
+        assert!(!tmp.path().join("colmap.db").exists());
         assert!(tmp.path().join("notes.txt").is_file());
     }
 
