@@ -40,6 +40,9 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 fn main() -> glib::ExitCode {
+    // Before anything opens a TLS connection: make aws-lc-rs (hybrid
+    // post-quantum key exchange) the process-wide rustls provider.
+    og_net::install_default_crypto_provider();
     if std::env::var_os("RUST_BACKTRACE").is_none() {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }

@@ -10,11 +10,11 @@ gstreamer = { workspace = true }
 gstreamer-app = { workspace = true }
 gstreamer-video = { workspace = true }
 image = { workspace = true }
+og-net = { path = "../og-net" }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-ureq = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]

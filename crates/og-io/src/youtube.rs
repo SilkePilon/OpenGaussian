@@ -56,14 +56,34 @@ pub struct Progress {
     pub eta: Option<String>,
 }
 
-pub fn binary_url(arch: &str) -> Option<&'static str> {
+/// yt-dlp release fetched by [`install`]. The binary is pinned and checked
+/// against the SHA-256 published in that release's `SHA2-256SUMS` (whose GPG
+/// signature by the yt-dlp signing key, fingerprint
+/// AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581, was verified when the
+/// hashes below were copied). Later updates go through `yt-dlp -U`
+/// ([`update`]), yt-dlp's own updater.
+///
+/// To bump: pick a tag from https://github.com/yt-dlp/yt-dlp/releases,
+/// `gpg --verify SHA2-256SUMS.sig SHA2-256SUMS`, and copy the
+/// `yt-dlp_linux` / `yt-dlp_linux_aarch64` lines.
+pub const YTDLP_VERSION: &str = "2026.11.23";
+
+pub fn pinned_binary(arch: &str) -> Option<og_net::PinnedDownload> {
     match arch {
-        "x86_64" => Some("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"),
-        "aarch64" => {
-            Some("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64")
-        }
+        "x86_64" => Some(og_net::PinnedDownload {
+            url: "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_linux",
+            sha256: "249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d",
+        }),
+        "aarch64" => Some(og_net::PinnedDownload {
+            url: "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_linux_aarch64",
+            sha256: "fb847a2e4a9ddc8cf5fcfb4bb7f42ba8969ecf72068def0278074f9d300bd13c",
+        }),
         _ => None,
     }
+}
+
+pub fn binary_url(arch: &str) -> Option<&'static str> {
+    pinned_binary(arch).map(|pin| pin.url)
 }
 
 pub fn default_bin_dir() -> Option<PathBuf> {
@@ -109,23 +129,19 @@ pub fn install(dest_dir: &Path, cancel: &AtomicBool) -> Result<PathBuf, YoutubeE
     }
     let _guard = InFlightGuard;
     let arch = std::env::consts::ARCH;
-    let url = binary_url(arch)
+    let pin = pinned_binary(arch)
         .ok_or_else(|| YoutubeError::Download(format!("unsupported architecture {arch}")))?;
     std::fs::create_dir_all(dest_dir)?;
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(300))
-        .build();
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|e| YoutubeError::Download(e.to_string()))?;
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| YoutubeError::Download(e.to_string()))?;
+    let agent = og_net::agent(
+        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(300),
+    );
+    // Nothing is written to disk, let alone executed, unless the hash matches.
+    let bytes = og_net::fetch_verified(&agent, &pin).map_err(|e| match e {
+        og_net::FetchError::Checksum { .. } => YoutubeError::Verify(e.to_string()),
+        other => YoutubeError::Download(other.to_string()),
+    })?;
     if cancel.load(Ordering::Relaxed) {
         return Err(YoutubeError::Cancelled);
     }
@@ -470,6 +486,25 @@ mod tests {
     }
 
     #[test]
+    fn the_binary_is_pinned_to_a_release_and_a_sha256() {
+        for arch in ["x86_64", "aarch64"] {
+            let pin = pinned_binary(arch).unwrap();
+            assert!(
+                pin.url
+                    .contains(&format!("/releases/download/{YTDLP_VERSION}/")),
+                "{arch}: {}",
+                pin.url
+            );
+            assert!(!pin.url.contains("/latest/"), "{arch}: {}", pin.url);
+            assert!(og_net::is_sha256_hex(pin.sha256), "{arch}: {}", pin.sha256);
+        }
+        assert_ne!(
+            pinned_binary("x86_64").unwrap().sha256,
+            pinned_binary("aarch64").unwrap().sha256
+        );
+    }
+
+    #[test]
     fn download_args_request_the_best_video_stream() {
         let args = download_args("https://youtu.be/abc", std::path::Path::new("/out"));
         let joined = args.join(" ");
@@ -794,6 +829,32 @@ mod tests {
         let err = install(tmp.path(), &cancel).unwrap_err();
         assert!(matches!(err, YoutubeError::Busy), "{err:?}");
         INSTALL_IN_FLIGHT.store(was_inflight, Ordering::SeqCst);
+    }
+
+    /// Downloads the pinned yt-dlp (~35 MB). Run with
+    /// `cargo test -p og-io youtube::tests::install_ -- --ignored`.
+    #[test]
+    #[ignore = "needs network"]
+    fn install_fetches_and_verifies_the_pinned_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let bin = install(tmp.path(), &cancel).expect("install");
+        assert_eq!(verify_binary(&bin).unwrap(), YTDLP_VERSION);
+    }
+
+    #[test]
+    #[ignore = "needs network"]
+    fn a_download_with_the_wrong_hash_is_refused() {
+        let pin = og_net::PinnedDownload {
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            ..pinned_binary(std::env::consts::ARCH).unwrap()
+        };
+        let agent = og_net::agent(
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(300),
+        );
+        let err = og_net::fetch_verified(&agent, &pin).unwrap_err();
+        assert!(matches!(err, og_net::FetchError::Checksum { .. }), "{err}");
     }
 
     #[test]
