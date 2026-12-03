@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/og-core",
     "crates/og-io",
+    "crates/og-net",
     "crates/og-sfm",
     "crates/og-train",
     "crates/og-viewer",
@@ -36,7 +37,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 gtk4 = { version = "0.11", features = ["v4_14"] }
 libadwaita = { version = "0.9", features = ["v1_7"] }
 tempfile = "3"
-ureq = "2"
+# HTTPS: rustls with the aws-lc-rs provider (hybrid X25519MLKEM768 key
+# exchange). `rustls-no-provider` keeps ureq from defaulting to ring; og-net
+# passes the provider explicitly.
+ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23.42", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+sha2 = "0.10"
 serial_test = "3"
 flate2 = "1"
 zip = { version = "2", default-features = false }

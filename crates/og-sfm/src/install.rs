@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,16 +77,30 @@ fn default_variant_with(support: &GpuSupport, override_var: Option<&str>) -> Var
     }
 }
 
-pub fn micromamba_url(arch: &str) -> Option<&'static str> {
+/// micromamba release fetched by [`install`], checked against the SHA-256 in
+/// the `.sha256` file published next to each binary in that release.
+///
+/// To bump: pick a tag from
+/// https://github.com/mamba-org/micromamba-releases/releases and copy the
+/// contents of `micromamba-linux-64.sha256` / `micromamba-linux-aarch64.sha256`.
+pub const MICROMAMBA_VERSION: &str = "2.10.0-0";
+
+pub fn pinned_micromamba(arch: &str) -> Option<og_net::PinnedDownload> {
     match arch {
-        "x86_64" => Some(
-            "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-linux-64",
-        ),
-        "aarch64" => Some(
-            "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-linux-aarch64",
-        ),
+        "x86_64" => Some(og_net::PinnedDownload {
+            url: "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-linux-64",
+            sha256: "701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd",
+        }),
+        "aarch64" => Some(og_net::PinnedDownload {
+            url: "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-linux-aarch64",
+            sha256: "3bb56786e21b9b24024f599fe9185b4a59dc3f9f59937a42311ee583adbbb23c",
+        }),
         _ => None,
     }
+}
+
+pub fn micromamba_url(arch: &str) -> Option<&'static str> {
+    pinned_micromamba(arch).map(|pin| pin.url)
 }
 
 pub fn default_install_dir() -> Option<PathBuf> {
@@ -179,22 +193,18 @@ fn ensure_micromamba(dest: &Path, progress: &mut dyn FnMut(String)) -> Result<()
         return Ok(());
     }
     let arch = std::env::consts::ARCH;
-    let url = micromamba_url(arch)
+    let pin = pinned_micromamba(arch)
         .ok_or_else(|| InstallError::Download(format!("unsupported architecture {arch}")))?;
-    progress("Downloading micromamba…".to_owned());
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(300))
-        .build();
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|e| InstallError::Download(e.to_string()))?;
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| InstallError::Download(e.to_string()))?;
+    progress(format!("Downloading micromamba {MICROMAMBA_VERSION}…"));
+    let agent = og_net::agent(
+        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(300),
+    );
+    // Nothing is written to disk, let alone executed, unless the hash matches.
+    let bytes = og_net::fetch_verified(&agent, &pin).map_err(|e| match e {
+        og_net::FetchError::Checksum { .. } => InstallError::Verify(e.to_string()),
+        other => InstallError::Download(other.to_string()),
+    })?;
     let tmp = dest.join("micromamba.partial");
     std::fs::write(&tmp, &bytes)?;
     make_executable_file(&tmp)?;
@@ -365,6 +375,25 @@ mod tests {
     }
 
     #[test]
+    fn micromamba_is_pinned_to_a_release_and_a_sha256() {
+        for arch in ["x86_64", "aarch64"] {
+            let pin = pinned_micromamba(arch).unwrap();
+            assert!(
+                pin.url
+                    .contains(&format!("/releases/download/{MICROMAMBA_VERSION}/")),
+                "{arch}: {}",
+                pin.url
+            );
+            assert!(!pin.url.contains("/latest/"), "{arch}: {}", pin.url);
+            assert!(og_net::is_sha256_hex(pin.sha256), "{arch}: {}", pin.sha256);
+        }
+        assert_ne!(
+            pinned_micromamba("x86_64").unwrap().sha256,
+            pinned_micromamba("aarch64").unwrap().sha256
+        );
+    }
+
+    #[test]
     fn nvidia_probe_wins_over_drm() {
         let tmp = tempfile::tempdir().unwrap();
         let probe = tmp.path().join("version");
@@ -437,6 +466,24 @@ mod tests {
         make_executable(&mm);
         ensure_micromamba(tmp.path(), &mut |_| {}).unwrap();
         assert_eq!(std::fs::read(&mm).unwrap(), b"#!/bin/sh\nexit 0\n");
+    }
+
+    /// Downloads the pinned micromamba (~15 MB). Run with
+    /// `cargo test -p og-sfm ensure_micromamba_downloads -- --ignored`.
+    #[test]
+    #[ignore = "needs network"]
+    fn ensure_micromamba_downloads_the_pinned_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        ensure_micromamba(tmp.path(), &mut |_| {}).expect("download");
+        let out = Command::new(tmp.path().join("micromamba"))
+            .arg("--version")
+            .output()
+            .expect("run micromamba");
+        let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        assert!(
+            MICROMAMBA_VERSION.starts_with(&version),
+            "{version} vs {MICROMAMBA_VERSION}"
+        );
     }
 
     #[test]

@@ -6,13 +6,13 @@ license.workspace = true
 
 [dependencies]
 colmap-reader = { workspace = true }
+og-net = { path = "../og-net" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-ureq = { workspace = true }
 
 [dev-dependencies]
 serial_test = { workspace = true }
